@@ -1,0 +1,539 @@
+class_name WorldHud
+extends Control
+
+## The HUD of the open land (Overworld) and of the tower (World): state, input, and the drawing primitives every screen
+## uses. Each screen is drawn, and its taps handled, by a part of its own (lane N2, Stage 4):
+##   world_hud_explore.gd   the title and the screen while exploring (labels over figures, buttons, stick, dash, tracker)
+##   world_hud_talk.gd      a conversation
+##   world_hud_gear.gd      the bag and the smith (gear by slot, buying, selling, honing)
+##   world_hud_craft.gd     a crafting station and the trader (lists of recipes or materials)
+##   world_hud_skills.gd    skills and perks
+##   world_hud_journal.gd   the quest journal
+##   world_hud_players.gd   the players online
+##   world_hud_map.gd       the land's map and the tower's (with Unstuck and Quality)
+## The parts hold no state of the HUD's own (only caches of what they lay out); everything a robot or a test reads stays
+## here, under the names it always had.
+
+const Look := preload("res://scripts/look.gd")  # art-direction looks (--look=a Cinderlight); off without the argument
+const LookUi := preload("res://scripts/look_ui.gd")
+const Art := preload("res://scripts/art.gd")  # Midjourney art read at run time; null (and the drawn look) when a file is missing
+const Brush := preload("res://scripts/brush.gd")  # the title's brush face
+const Explore := preload("res://scripts/world_hud_explore.gd")
+
+
+
+
+
+
+
+
+const GOLD := Color(1.0, 0.84, 0.55)
+## Screens that draw nothing that moves by itself: they are drawn again only when what they show changes (_still_key).
+const STILL := ["bag", "shop", "craft", "store", "skills", "perks", "quests"]
+
+var world: Node3D
+var screen := ""
+var craft_skill := "smithing"
+var page := 0
+var tab := "weapon"
+var build := Run.BUILD  # the build number on the title; pin_bot fixes it so a release does not change the pins
+
+var _font: Font
+var _stick_touch := -1
+var _stick_origin := Vector2.ZERO
+var _look_touch := -1
+var _caption := ""
+var _caption_age := 0.0
+var _clock := 0.0
+var _vignette: GradientTexture2D
+var _note := ""
+var _note_age := 9.0
+var _pops: Array = []
+var _talk := {}
+var _jr_page := 0
+var sell_mode := false
+var _banner := ""
+var _banner_age := 9.0
+## Tower only: seconds until the Unstuck entry may be used again (the land keeps its own in the mover).
+var _unstuck_wait := 0.0
+const UNSTUCK_WAIT := 10.0
+## The screen whose icons are cached (Art): they are released when it closes or changes, the title's art once play begins.
+var _art_screen := ""
+var _art_title := false
+## What a still screen showed when it was last drawn (see STILL).
+var _drawn_key: Array = []
+
+var explore: Explore
+## The screens other than exploring are compiled on first use, not at the title (10 Dec, phone tier: a compiled script
+## costs malloc for as long as the session lasts; docs/PERF_BUDGET.md, "Two tiers"). Read them through these names.
+const PARTS := {"talker": "talk", "gear": "gear", "lists": "craft", "skills": "skills", "journal": "journal", "players": "players", "map": "map"}
+var _parts := {}
+var talker:
+	get: return _part("talker")
+var gear:
+	get: return _part("gear")
+var lists:
+	get: return _part("lists")
+var skills:
+	get: return _part("skills")
+var journal:
+	get: return _part("journal")
+var players:
+	get: return _part("players")
+var map:
+	get: return _part("map")
+
+
+func _part(key: String) -> Variant:
+	if not _parts.has(key):
+		_parts[key] = (load("res://scripts/world_hud_%s.gd" % PARTS[key]) as GDScript).new(self)
+	return _parts[key]
+
+
+## The HUD for a world (the land or the tower), on a canvas layer of its own over the whole screen.
+static func attach(host: Node3D) -> WorldHud:
+	var layer := CanvasLayer.new()
+	host.add_child(layer)
+	var hud := WorldHud.new()
+	hud.world = host
+	layer.add_child(hud)
+	hud.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	return hud
+
+
+## The stick `v` with the walking keys held (WASD or the arrows) added, as both worlds read them.
+static func move_keys(v: Vector2) -> Vector2:
+	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): v.y -= 1.0
+	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): v.y += 1.0
+	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): v.x -= 1.0
+	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): v.x += 1.0
+	return v
+
+
+func _init() -> void:
+	explore = Explore.new(self)
+
+
+func _ready() -> void:
+	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_font = ThemeDB.fallback_font
+	if ResourceLoader.exists("res://fonts/cinzel-700.woff2"):
+		_font = load("res://fonts/cinzel-700.woff2")
+	var g := Gradient.new()
+	g.set_color(0, Color(0, 0, 0, 0))
+	g.set_color(1, Color(0, 0, 0, 0.6))
+	g.set_offset(0, 0.5)
+	_vignette = GradientTexture2D.new()
+	_vignette.gradient = g
+	_vignette.fill = GradientTexture2D.FILL_RADIAL
+	_vignette.fill_from = Vector2(0.5, 0.5)
+	_vignette.fill_to = Vector2(1.0, 1.0)
+	_vignette.width = 128
+	_vignette.height = 128
+
+
+func open_craft(skill: String) -> void:
+	open("craft")
+	craft_skill = skill
+
+
+func talk(d: Dictionary) -> void:
+	if d.lines.is_empty() or world.duel != null:
+		return
+	_talk = d
+	_talk.i = 0
+	if _parts.has("talker"):
+		talker.forget()
+	open("talk")
+
+
+func announce(text: String) -> void:
+	_banner = text
+	_banner_age = 0.0
+
+
+func open(which: String) -> void:
+	if which != screen and which != "talk":
+		Sfx.ui("ui_open")
+	screen = which
+	page = 0
+	_jr_page = 0
+	tab = "weapon"
+	world.stick = Vector2.ZERO
+	_stick_touch = -1
+
+
+func _buttons() -> Dictionary:
+	var s := size
+	return {
+		"act": Rect2(s.x - 230, s.y - 220, 170, 170),
+		"dash": Rect2(s.x - 380, s.y - 180, 130, 130),
+		"jump": Rect2(s.x - 380, s.y - 370, 130, 130),
+		"bag": Rect2(s.x - 150, 26, 100, 60),
+		"map": Rect2(s.x - 262, 26, 100, 60),
+		"skills": Rect2(s.x - 394, 26, 120, 60),
+		"quests": Rect2(s.x - 536, 26, 130, 60),
+		"online": Rect2(s.x - 716, 26, 168, 60),
+		"build": Rect2(s.x - 846, 26, 118, 60),
+	}
+
+
+## The Quality button (perf.gd's --quality-toggle debug flag calls it by name).
+func _toggle_quality() -> void:
+	map.toggle_quality()
+
+
+func _panel() -> Rect2:
+	if screen in ["map", "skills", "craft", "store", "quests", "perks", "players"]:
+		return Rect2(50, 30, size.x - 100, size.y - 60)
+
+	return Rect2(size.x * 0.36, 24, size.x * 0.64 - 40, size.y - 48)
+
+
+## Where a tap counts for a small button: on a touch screen a little beyond what is drawn (the HUD is 1280x720 shrunk
+## to the phone, so a 60-unit button is only about 32 CSS pixels tall there).
+func _tap(r: Rect2, pad := 14.0) -> Rect2:
+	return r.grow_individual(pad * 0.4, pad * 1.6, pad * 0.4, pad * 1.6) if Look.touch() else r
+
+
+func _close_rect() -> Rect2:
+	var p := _panel()
+	return Rect2(p.end.x - 76, p.position.y + 12, 60, 60)
+
+
+func _input(event: InputEvent) -> void:
+	Look.saw(event)
+	# The duel has its own buttons, some where ours are: while it runs, or while this HUD is hidden, ignore taps.
+	if not is_visible_in_tree() or world.duel != null:
+		if event is InputEventScreenTouch and not event.pressed:
+			if event.index == _stick_touch:
+				_stick_touch = -1
+				world.stick = Vector2.ZERO
+			if event.index == _look_touch:
+				_look_touch = -1
+		return
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			_press(event.index, event.position)
+		else:
+			if event.index == _stick_touch:
+				_stick_touch = -1
+				world.stick = Vector2.ZERO
+			if event.index == _look_touch:
+				_look_touch = -1
+	elif event is InputEventScreenDrag:
+		if event.index == _stick_touch:
+			world.stick = ((event.position - _stick_origin) / 80.0).limit_length(1.0)
+		elif event.index == _look_touch:
+			world.cam_yaw -= event.relative.x * 0.006
+			world.look_cool = 2.5
+	elif event is InputEventKey and event.pressed and not event.echo:
+		match event.keycode:
+			KEY_E, KEY_SPACE, KEY_ENTER:
+				if not world.started:
+					world.begin()
+				elif event.keycode == KEY_SPACE and world.is_land and screen == "":
+					world.mover.try_jump()  # on the land Space jumps; E and Enter still act
+				elif screen == "":
+					world.interact()
+			KEY_SHIFT:
+				if world.is_land and screen == "" and world.started:
+					world.mover.try_dash()
+			KEY_I: open("bag") if screen == "" else _close()
+			KEY_M: open("map") if screen == "" else _close()
+			KEY_K: open("skills") if screen == "" else _close()
+			KEY_J: open("quests") if screen == "" else _close()
+			KEY_ESCAPE:
+				if screen == "" and _builder() != null and _builder().active:
+					_builder().toggle()
+				_close()
+			KEY_B:
+				if screen == "" and world.is_land and world.has_method("builder") and world.started:
+					world.builder().toggle()
+			KEY_X:
+				if screen == "" and _builder() != null and _builder().active:
+					_builder().remove()
+			KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9:
+				if screen == "" and _builder() != null and _builder().active:
+					_builder().pick = _builder().ORDER[event.keycode - KEY_1]
+
+
+## The land's home building (overworld_build.gd) once loaded, or null (not yet used; the tower; the pin's stand-in world).
+func _builder() -> Variant:
+	return world.get("build") if world.is_land else null
+
+
+## Whether this world can build at all (the land; not the pin's stand-in world).
+func _can_build() -> bool:
+	return world.is_land and world.has_method("builder")
+
+
+## The piece bar shown while building: one box per piece, under the top buttons.
+func _build_bar() -> Array:
+	var n := 9  # overworld_build.gd ORDER
+	var w := minf(96.0, (size.x - 440.0) / n - 8.0)
+	var out: Array = []
+	for i in n:
+		out.append(Rect2(size.x - 24 - (n - i) * (w + 8.0), 100, w, 52))
+	return out
+
+
+func _close() -> void:
+	if screen != "" and screen != "talk":
+		Sfx.ui("ui_close")
+	screen = ""
+
+
+func _press(index: int, pos: Vector2) -> void:
+	if not world.started:
+		world.begin()
+		return
+	if screen == "talk":
+		talker.press(pos)
+		return
+	if screen != "":
+		Sfx.ui("ui_click")
+	if screen == "skills" and _tap(skills.perk_button()).has_point(pos):
+		open("perks")
+		return
+	if screen == "perks":
+		skills.press_perks(pos)
+		return
+	if screen == "players":
+		players.press(pos)
+		return
+	if screen == "map" and map.press(pos):
+		return
+	if screen == "quests":
+		journal.press(pos)
+		return
+	if screen in ["map", "skills"]:
+		_close()
+		return
+	if screen in ["craft", "store"]:
+		lists.press(pos)
+		return
+	if screen != "":
+		gear.press(pos)
+		return
+	explore.press(index, pos)
+
+
+func _say(text: String) -> void:
+	_note = text
+	_note_age = 0.0
+
+
+func _process(delta: float) -> void:
+	_clock += delta
+	_unstuck_wait = maxf(_unstuck_wait - delta, 0.0)
+	_note_age += delta
+	_banner_age += delta
+	while not Run.xp_log.is_empty():
+		_pops.append({"text": Run.xp_log.pop_front(), "age": -0.25 * _pops.size()})
+	for p in _pops:
+		p.age += delta
+	_pops = _pops.filter(func(p): return p.age < 1.6)
+	if screen != _art_screen:
+		if Art.cached() > 0:
+			Art.release("icon_")
+			Art.release("frame_")
+		_art_screen = screen
+	if _art_title and world.started:
+		Art.release("ui_title")
+		Brush.release()
+		_art_title = false
+	if Run.cutscene_waiting() and world.started and screen == "" and world.get("duel") == null and not world.get("_leaving"):
+		Run.cutscene().call(&"play_waiting", world)  # a story beat the game reached (cutscene.gd): played once the hero is free
+	if _caption == "" and not Run.captions.is_empty() and world.started and screen == "":
+		_caption = Run.captions.pop_front()
+		_caption_age = 0.0
+	if _caption != "":
+		_caption_age += delta
+		if _caption_age > 3.0 + _caption.length() * 0.05:
+			_caption = ""
+	if screen in STILL and world.started:
+		var key := _still_key()
+		if key == _drawn_key:
+			return
+		_drawn_key = key
+	else:
+		_drawn_key = []
+	queue_redraw()
+
+
+## Everything a still screen's drawing reads: the HUD's own state, the save (every figure these screens show comes from
+## Run.data and the fixed tables), the quest revision, the input device's wording and the quality level (the faces).
+func _still_key() -> Array:
+	return [screen, size, tab, page, sell_mode, craft_skill, _jr_page, _note if _note_age < 2.5 else "", Look.touch(), Run.quality_rev,
+		Quests.rev, Run.data.hash(), is_visible_in_tree()]
+
+
+func _text(text: String, pos: Vector2, font_size: int, color: Color, centered := true, max_w := -1.0) -> void:
+	if Look.cinder():
+		_text_look(text, pos, font_size, color, centered, max_w)
+		return
+	var w := _font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+
+	var zoom := 1.0
+	if max_w > 0.0 and w > max_w:
+		zoom = max_w / w
+	var p := Vector2(-w * 0.5, 0) if centered else Vector2.ZERO
+	draw_set_transform(pos, 0.0, Vector2(zoom, zoom))
+	draw_string_outline(_font, p, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, 6, Color(0, 0, 0, color.a * 0.8))
+	draw_string(_font, p, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, color)
+	draw_set_transform(Vector2.ZERO)
+
+
+## `_text` in Cinderlight: bone and ember-gold for white and gold, the plain face for body sizes.
+func _text_look(text: String, pos: Vector2, font_size: int, color: Color, centered: bool, max_w: float) -> void:
+	var f := LookUi.font(_font, font_size)
+	if text.is_valid_int():
+		f = LookUi.body(_font)  # figures: Cinzel's 1 reads as a capital I
+	var w := f.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var zoom := 1.0
+	if max_w > 0.0 and w > max_w:
+		zoom = max_w / w
+	var p := Vector2(-w * 0.5, 0) if centered else Vector2.ZERO
+	draw_set_transform(pos, 0.0, Vector2(zoom, zoom))
+	draw_string_outline(f, p, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, 6 if f == _font else 4, Color(0, 0, 0, color.a * 0.8))
+	draw_string(f, p, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Look.ui_text(color))
+	draw_set_transform(Vector2.ZERO)
+
+
+func _wrapped(text: String, center: Vector2, font_size: int, color: Color, width: float) -> void:
+	var lines := _wrap(text, font_size, width)
+	var lh := font_size * 1.35
+	var top := center.y - (lines.size() - 1) * lh * 0.5
+	draw_rect(Rect2(center.x - width * 0.5 - 24, top - lh, width + 48, lines.size() * lh + lh * 0.7), Color(0, 0, 0, 0.62 * color.a))
+	for i in lines.size():
+		_text(lines[i], Vector2(center.x, top + i * lh), font_size, color)
+
+
+func _box(r: Rect2, lit := false) -> void:
+	if Look.cinder():
+		LookUi.box(self, r, lit)
+		return
+	draw_rect(r, Color(0.16, 0.13, 0.09, 0.96) if lit else Color(0.09, 0.08, 0.08, 0.94))
+	draw_rect(r, Color(GOLD.r, GOLD.g, GOLD.b, 0.95 if lit else 0.45), false, 2.0)
+
+
+func _diamond(c: Vector2, r: float, col: Color) -> void:
+	if Look.cinder():
+		col = Look.ui_text(col)
+	draw_colored_polygon(PackedVector2Array([c + Vector2(0, -r), c + Vector2(r, 0), c + Vector2(0, r), c + Vector2(-r, 0)]), col)
+
+
+## The currency mark: a garlic bulb `r` across the middle, centred on `c`, in the cel style (ink outline, flat bone with
+## an ash shadow on its right, inked clove lines, a stem and a root tuft). Drawn the same in every look.
+func _garlic(c: Vector2, r: float) -> void:
+	var ink := Color("#0E0C0B")
+	var bone := Color("#E8E0CF")
+	var ash := Color("#8A8580")
+	var o := c + Vector2(0, r * 0.12)
+	var pts := PackedVector2Array()
+	for i in 28:
+		var a := TAU * i / 28.0
+		var up := cos(a)
+		var neck := smoothstep(0.35, 1.0, up)
+		pts.append(o + Vector2(sin(a) * r * lerpf(1.0, 0.16, neck), -up * r * (0.92 if up > 0.0 else 0.78) - neck * r * 0.5))
+	var shade := pts.slice(0, 15)
+	var rim := PackedVector2Array()
+	for p in pts:
+		rim.append(p + (p - o).normalized() * maxf(1.5, r * 0.16))
+	draw_colored_polygon(rim, ink)
+	draw_colored_polygon(pts, bone)
+	draw_colored_polygon(shade, ash)
+	var w := maxf(1.0, r * 0.1)
+	for k in [-0.5, 0.12, 0.62]:
+		var line := PackedVector2Array()
+		for j in 7:
+			var t := j / 6.0
+			line.append(o + Vector2(k * r * sin(PI * t) * 1.05, lerpf(-r * 1.2, r * 0.7, t)))
+		draw_polyline(line, ink, w)
+	draw_line(o + Vector2(0, -r * 1.36), o + Vector2(r * 0.12, -r * 1.75), ink, maxf(2.0, r * 0.22))
+	for dx in [-0.3, 0.0, 0.3]:
+		draw_line(o + Vector2(dx * r, r * 0.8), o + Vector2(dx * r * 1.5, r * 1.08), ink, w)
+
+
+## The close button (a box with a cross) of the gear and list screens.
+func _close_button(cr: Rect2) -> void:
+	_box(cr)
+	draw_line(cr.position + Vector2(18, 18), cr.end - Vector2(18, 18), Color.WHITE, 4.0)
+	draw_line(cr.position + Vector2(42, 18), cr.position + Vector2(18, 42), Color.WHITE, 4.0)
+
+
+## The backdrop and frame of a full-panel screen.
+func _shade(s: Vector2) -> Rect2:
+	draw_rect(Rect2(Vector2.ZERO, s), Color(0, 0, 0, 0.78))
+	var p := _panel()
+	_box(p)
+	return p
+
+
+func _draw() -> void:
+	var s := size
+	if not Look.cinder():  # the look darkens the frame's edge itself (Look._veil)
+		draw_texture_rect(_vignette, Rect2(Vector2.ZERO, s), false)
+	if not world.started:
+		explore.draw_title(s)
+		return
+	match screen:
+		"": explore.draw(s)
+		"map": map.draw(s)
+		"skills": skills.draw_skills(s)
+		"quests": journal.draw(s)
+		"perks": skills.draw_perks(s)
+		"players": players.draw(s)
+		"talk": talker.draw(s)
+		"craft", "store": lists.draw(s)
+		_: gear.draw(s)
+
+
+## Tracker: up to three open quests, each as "name: step" (see Quests.tracker_ids).
+func tracker_lines() -> Array:
+	var out: Array = []
+	for qid in Quests.tracker_ids():
+		out.append(Quests.track_text(qid))
+	return out
+
+
+## Width of the dialogue text: the whole box, or the left part when choices stand on the right.
+func talk_width(with_choices: bool) -> float:
+	return talker.text_width(with_choices)
+
+
+## Rows a text takes when wrapped as the HUD wraps it (the quest bot checks lines against its boxes).
+func rows_for(text: String, font_size: int, width: float) -> int:
+	return _wrap(text, font_size, width).size()
+
+
+func text_width(text: String, font_size: int) -> float:
+	return _font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+
+
+func choice_center(i: int) -> Vector2:
+	return talker.choice_rect(i).get_center()
+
+
+## Journal cards whose text would not fit (the quest bot fails on any).
+func journal_check() -> Array:
+	return journal.check()
+
+
+func journal_pages() -> int:
+	return journal.pages()
+
+
+func _wrap(text: String, font_size: int, width: float) -> Array:
+	var lines: Array = []
+	var cur := ""
+	for word in text.split(" "):
+		var trial := word if cur == "" else cur + " " + word
+		if _font.get_string_size(trial, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > width and cur != "":
+			lines.append(cur)
+			cur = word
+		else:
+			cur = trial
+	lines.append(cur)
+	return lines

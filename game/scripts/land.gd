@@ -1,0 +1,385 @@
+class_name Land
+extends RefCounted
+
+const Look := preload("res://scripts/look.gd")  # debug art-direction looks (--look=a|b|c); off without the argument
+
+const X_MAX := 220.0
+const Z_MIN := -262.0
+const Z_MAX := 200.0
+const CHUNK := 40.0
+const VILLAGE := Vector2(0, 20)
+const VILLAGE_R := 44.0
+const START := Vector3(0, 0, 34)
+const TOWER := Vector2(0, -236)
+const TOWER_GATE := Vector2(0, -212)
+const LAKE := Vector2(126, 132)
+const LAKE_R := 38.0
+const BRIDGE := Rect2(66, -6, 28, 6)
+const STONES_Z := -150.0
+const WATER_Y := -0.55
+
+const ROADS := [
+	[Vector2(0, 20), Vector2(0, -210)],
+	[Vector2(0, 16), Vector2(60, -3), Vector2(100, -3), Vector2(126, -14)],
+	[Vector2(126, -14), Vector2(132, -90), Vector2(124, -170)],
+	[Vector2(0, 20), Vector2(-70, 6), Vector2(-150, -10)],
+	[Vector2(0, 24), Vector2(-20, 58), Vector2(-20, 84), Vector2(-90, 140)],
+	[Vector2(8, 30), Vector2(46, 58), Vector2(46, 80), Vector2(70, 90), Vector2(89, 114)],
+	[Vector2(-110, 67), Vector2(-70, 64), Vector2(-30, 63.5), Vector2(-20, 63.5)],
+	# Ballusbag's own streets: Castle Street (market to the keep), the ginnel to the quay gate and jetty, the wharf.
+	[Vector2(0, -13), Vector2(-15, -13)],
+	[Vector2(17, 36.6), Vector2(19, 50), Vector2(22, 60), Vector2(22, 64)],
+	[Vector2(46, 80), Vector2(38, 85.8), Vector2(12, 85.8)],
+]
+
+## The canal (docs: plans/SKIPTON_PLAN.md, phase 1): a cut from Mirefen's edge, past the lock, through the
+## Ballusbag basin and into the river. Water within about 4 m of the line (or of the basin's ellipse).
+const CANAL := [Vector2(-112, 76), Vector2(-70, 72), Vector2(-30, 71), Vector2(24, 74), Vector2(75, 64), Vector2(99, 55)]
+const BASIN := Vector2(24, 74)
+const BASIN_AXES := Vector2(12, 4)
+## A canal distance counts this many times a river distance, so the river's carve, shore and bank rules give a narrower cut.
+const CANAL_K := 1.5
+## Walkable decks over water: the river bridge (BRIDGE, kept first), the south-west and south-east road bridges over the
+## canal, the lock's footbridge and the basin jetty. Their deck height is 0.75, or the ground where that is higher.
+const BRIDGES := [BRIDGE, Rect2(-23, 63.5, 6, 16), Rect2(43, 61.7, 6, 16), Rect2(-72, 64, 4, 16), Rect2(20, 63, 4, 9)]
+const LOCK_X := -70.0
+
+## The town wall: a ring around Ballusbag with a gap at each road and at the quay. GATES are angles atan2(z - 20, x).
+const WALL_R := 46.0
+const WALL_HALF := 0.9
+const GATE_HALF := 0.1
+const GATES := [-1.5708, -0.3896, -2.9442, 2.0217, 0.7069, 1.0721]
+const KEEP := Vector2(-22, -14)
+const STALLS := [Vector2(-7, -2), Vector2(7, -2), Vector2(-7, -10), Vector2(7, -10)]
+## District names shown on the map, with where each label sits.
+const DISTRICTS := [["Market", 0, -6], ["Castle Ward", -22, -24], ["Craft Ward", -26, 14], ["Canal Ward", 24, 88], ["Residential", 18, 40]]
+
+## Region colour scripts, Art Bible section 3 (G1). Colours are sRGB hex. ground: vertex colour of the
+## terrain; fog: fog and horizon colour; key: sun colour by day; amb: flat ambient colour.
+## The Meadows, The Scar and The Old Ruins have no bible row: the Meadows sit a little cooler than
+## Hearthvale, the Scar is Hearthvale's earth with the green taken out, the Ruins are a grey-blue stone.
+const BIOMES := {
+	"village": {"name": "Ballusbag", "ground": Color("#5E6B38"), "fog": Color("#918E85"), "key": Color("#FFE2B8"), "amb": Color("#8795A8"), "foe": ""},
+	"meadow": {"name": "The Pale Acres", "ground": Color("#5A6B3C"), "fog": Color("#888D85"), "key": Color("#F5E6C4"), "amb": Color("#7E8FA4"), "foe": "thrall", "beast": "deer"},
+	"forest": {"name": "Gibbet Wood", "ground": Color("#445A40"), "fog": Color("#4A5F54"), "amb_k": 1.7, "key": Color("#DDE8C4"), "amb": Color("#7C9186"), "foe": "bandit", "alt": "poacher", "beast": "deer"},
+	"marsh": {"name": "Mirefen", "ground": Color("#4A4634"), "fog": Color("#66756E"), "key": Color("#E6E2D0"), "amb": Color("#6A7C82"), "foe": "wight", "alt": "hexer", "beast": "boar"},
+	"quarry": {"name": "The Delf", "ground": Color("#5A5248"), "fog": Color("#76706A"), "key": Color("#F0E2C8"), "amb": Color("#77716E"), "foe": "brute"},
+	"ruins": {"name": "Kingsrubble", "ground": Color("#4F4F4A"), "fog": Color("#5F6068"), "key": Color("#D9DDE6"), "amb": Color("#5E6472"), "foe": "keeper", "alt": "seer"},
+	"ashlands": {"name": "The Ashlands", "ground": Color("#504D4C"), "fog": Color("#4A3A36"), "key": Color("#DDD5D0"), "amb_k": 1.7, "amb": Color("#666565"), "foe": "pyre"},
+}
+
+## BOOOKINESS (overworld_booky.gd): each region's level 0-3, set when the land loads and as it rises.
+## A level moves the ground toward HEAL (warmer, greener) and the sky toward Ballusbag's, a third per level,
+## and calms the region's foes (NOTICE: how near a foe spots you, by level; 0 = never starts a fight).
+static var booky := {}
+const BOOKY_NAMES := ["WELL BOOKY", "A BIT BOOKY", "LESS BOOKY", "FUCKING CHILLINGGGGG"]
+const HEAL := {"meadow": Color("#6E8A3E"), "forest": Color("#4E7A3A"), "marsh": Color("#5C6E3A"), "quarry": Color("#6E6A48"),
+	"ruins": Color("#5C6A4C"), "ashlands": Color("#5E5C48")}
+const NOTICE := [11.0, 8.0, 5.0, 0.0]
+const LEASH := [30.0, 22.0, 15.0, 0.0]
+
+
+static func heal(b: String) -> float:
+	return float(booky.get(b, 0)) / 3.0
+
+
+static func healed(b: String, c: Color) -> Color:
+	return c.lerp(HEAL[b], heal(b)) if HEAL.has(b) and booky.get(b, 0) > 0 else c
+
+
+## The aggro level of a region's foes: the Ashlands always fight.
+static func calm_level(b: String) -> int:
+	return 0 if b == "ashlands" else int(booky.get(b, 0))
+
+## Road and shore blends in ground_color_with: Dirt trail light (bible 2.1) and a muddy shore.
+const ROAD_COLOR := Color("#8A7552")
+const SHORE_COLOR := Color("#5A5238")
+
+## The land's foes are data: the "wild" table of game/data/foes.json (docs/CONTENT_DATA.md).
+static var FOES: Dictionary = Content.dict("foes", "wild")
+
+const NODES := {
+	"oak": {"skill": "woodcutting", "level": 1, "mat": "oak_log", "xp": 22, "charges": 4, "verb": "CHOP", "label": "Oak", "tool": "axe"},
+	"pine": {"skill": "woodcutting", "level": 15, "mat": "pine_log", "xp": 55, "charges": 4, "verb": "CHOP", "label": "Pine", "tool": "axe"},
+	"ashwood": {"skill": "woodcutting", "level": 40, "mat": "ash_log", "xp": 130, "charges": 3, "verb": "CHOP", "label": "Ashwood", "tool": "axe"},
+	"copper": {"skill": "mining", "level": 1, "mat": "copper_ore", "xp": 24, "charges": 4, "verb": "MINE", "label": "Copper rock", "tool": "pick"},
+	"iron": {"skill": "mining", "level": 15, "mat": "iron_ore", "xp": 58, "charges": 4, "verb": "MINE", "label": "Iron rock", "tool": "pick"},
+	"ember": {"skill": "mining", "level": 40, "mat": "ember_ore", "xp": 140, "charges": 3, "verb": "MINE", "label": "Ember vein", "tool": "pick"},
+	"trout": {"skill": "fishing", "level": 1, "mat": "trout", "xp": 26, "charges": 6, "verb": "FISH", "label": "Trout run", "tool": ""},
+	"pike": {"skill": "fishing", "level": 20, "mat": "pike", "xp": 65, "charges": 6, "verb": "FISH", "label": "Pike shallows", "tool": ""},
+	"cinderfish": {"skill": "fishing", "level": 45, "mat": "cinderfish", "xp": 150, "charges": 5, "verb": "FISH", "label": "Cinderfish pool", "tool": ""},
+	"marigold": {"skill": "foraging", "level": 1, "mat": "marigold", "xp": 20, "charges": 1, "verb": "PICK", "label": "Hearthbloom", "tool": ""},
+	"bogroot": {"skill": "foraging", "level": 20, "mat": "bogroot", "xp": 60, "charges": 1, "verb": "PICK", "label": "Bogroot", "tool": ""},
+	"ashbloom": {"skill": "foraging", "level": 40, "mat": "ashbloom", "xp": 140, "charges": 1, "verb": "PICK", "label": "Ashbloom", "tool": ""},
+}
+
+const PLACES := [
+	{"id": "smith", "type": "smith", "pos": Vector2(-14, 8), "label": "The Smith", "r": 4.0},
+	{"id": "anvil", "type": "station", "skill": "smithing", "pos": Vector2(-19, 13), "label": "Anvil", "r": 2.0},
+	{"id": "range", "type": "station", "skill": "cooking", "pos": Vector2(14, 6), "label": "Scran Fire", "r": 2.5},
+	{"id": "alchemy", "type": "station", "skill": "alchemy", "pos": Vector2(20, 22), "label": "Alchemy table", "r": 2.5},
+	{"id": "fletch", "type": "station", "skill": "fletching", "pos": Vector2(-22, 28), "label": "Fletching bench", "r": 2.5},
+	{"id": "store", "type": "store", "pos": Vector2(12, 36), "label": "The Fence", "r": 3.0},
+	{"id": "task", "type": "task", "pos": Vector2(-8, 40), "label": "Tally Post", "r": 3.0},
+	{"id": "hearth", "type": "brazier", "pos": Vector2(0, 22), "label": "Hearth", "r": 3.0},
+	{"id": "camp_fire", "type": "station", "skill": "cooking", "pos": Vector2(85, 110), "label": "Tam's Fire", "r": 3.0},
+	{"id": "scar_anvil", "type": "station", "skill": "smithing", "pos": Vector2(132, -22), "label": "Quarry anvil", "r": 3.0},
+	{"id": "stones", "type": "stones", "pos": Vector2(60, -150), "label": "Slippy Stones", "r": 3.0},
+	{"id": "tower", "type": "tower", "pos": TOWER_GATE, "label": "The Ashgrave", "r": 8.0},
+
+	{"id": "elder", "type": "npc", "pos": Vector2(5, 27), "label": "Elder Maren", "r": 2.5},
+	{"id": "alchemist", "type": "npc", "pos": Vector2(23, 25), "label": "Sister Wren", "r": 2.5},
+	{"id": "fisher", "type": "npc", "pos": Vector2(88, 113.5), "label": "Old Tam", "r": 2.5},
+	{"id": "ranger", "type": "npc", "pos": Vector2(-146, -7), "label": "Warden Isolde", "r": 3.0},
+	{"id": "nan", "type": "npc", "pos": Vector2(-50, 4), "label": "Nan Harrow", "r": 2.5},
+	{"id": "oswin", "type": "npc", "pos": Vector2(116, -166), "label": "Keeper Oswin", "r": 2.5},
+	{"id": "hobb", "type": "npc", "pos": Vector2(-8, 24), "label": "Old Hobb", "r": 2.5},
+	{"id": "kayleigh", "type": "npc", "pos": Vector2(-14, 30), "label": "Kayleigh", "r": 2.5},
+	{"id": "ketch", "type": "npc", "pos": Vector2(36, 58), "label": "Brother Ketch", "r": 2.5},
+	{"id": "dunn", "type": "npc", "pos": Vector2(-100, 6), "label": "Ledger Dunn", "r": 2.5},
+	{"id": "tyler", "type": "npc", "pos": Vector2(104, -172), "label": "Tyler", "r": 2.5},
+	{"id": "daz", "type": "npc", "pos": Vector2(52, 4), "label": "Daz the Pedlar", "r": 2.5},
+	{"id": "shrine", "type": "spot", "pos": Vector2(-92, 143), "label": "Mire shrine", "r": 4.0},
+	{"id": "altar", "type": "spot", "pos": Vector2(126, -174), "label": "Broken altar", "r": 4.0},
+	{"id": "circle", "type": "spot", "pos": Vector2(44, 104), "label": "Standing stones", "r": 7.0},
+	{"id": "watch", "type": "spot", "pos": Vector2(-64, -72), "label": "Fallen watchtower", "r": 5.0},
+]
+
+## Ballusbag's terraces: rows of joined houses, [front from, front to, depth, houses]. They stand behind the front line,
+## toward Vector2(-dir.y, dir.x) when depth is positive (the other way when negative), doors to the street.
+const TERRACES := [[Vector2(11, -9.5), Vector2(11, 0.4), -6.0, 3], [Vector2(25.5, 12.1), Vector2(37.5, 8.3), 6.0, 3],
+	[Vector2(33.5, 19.5), Vector2(33.5, 26), -6.0, 2], [Vector2(-30, 25.5), Vector2(-30, 34.5), 6.0, 2],
+	[Vector2(-31, 8.5), Vector2(-37, 8.5), 6.0, 1], [Vector2(-17.4, 44.7), Vector2(-21.5, 51.7), 6.0, 2],
+	[Vector2(4, 1.5), Vector2(4, 9.5), -4.5, 2], [Vector2(36, 29), Vector2(36, 37), -4.5, 2],
+	[Vector2(-4, -15), Vector2(-4, -20.5), -5.5, 2], [Vector2(14.9, 46), Vector2(16.5, 54), 5.0, 2],
+	[Vector2(4, -16.5), Vector2(4, -20.5), 4.0, 1], [Vector2(-10.5, -6.5), Vector2(-10.5, 0.5), 4.0, 2]]
+## The wharf and its warehouses on the basin's south bank: no scatter within this circle.
+const WHARF := Vector2(26, 92)
+
+const HOUSES := [Vector2(-26, 0), Vector2(26, -2), Vector2(30, 30), Vector2(-30, 40), Vector2(-1, 54), Vector2(25, 52), Vector2(-34, 20), Vector2(8, 59)]
+
+
+static func river_x(z: float) -> float:
+	return 80.0 + 20.0 * sin(z / 55.0)
+
+
+static func river_dist(x: float, z: float) -> float:
+	return absf(x - river_x(z))
+
+
+static func lake_dist(x: float, z: float) -> float:
+	return Vector2(x, z).distance_to(LAKE)
+
+
+## Distance to the canal's water line (the polyline or the basin's ellipse), 0 inside the basin. Far from it: 9999.
+static func canal_dist(x: float, z: float) -> float:
+	if x < -130.0 or x > 115.0 or z < 35.0 or z > 100.0:
+		return 9999.0
+	var p := Vector2(x, z)
+	var best := 9999.0
+	for i in CANAL.size() - 1:
+		var a: Vector2 = CANAL[i]
+		var b: Vector2 = CANAL[i + 1]
+		var t := clampf((p - a).dot(b - a) / (b - a).length_squared(), 0.0, 1.0)
+		best = minf(best, p.distance_to(a + (b - a) * t))
+	var e := ((p - BASIN) / BASIN_AXES).length()
+	return minf(best, maxf(0.0, (e - 1.0) * BASIN_AXES.y))
+
+
+## The nearest point of the canal's water line to p (for facing the water).
+static func canal_point(p: Vector2) -> Vector2:
+	var best := BASIN
+	var bd := p.distance_to(BASIN) - BASIN_AXES.y
+	for i in CANAL.size() - 1:
+		var a: Vector2 = CANAL[i]
+		var b: Vector2 = CANAL[i + 1]
+		var q: Vector2 = a + (b - a) * clampf((p - a).dot(b - a) / (b - a).length_squared(), 0.0, 1.0)
+		if p.distance_to(q) < bd:
+			bd = p.distance_to(q)
+			best = q
+	return best
+
+
+## River distance, or the canal's scaled by CANAL_K where that is nearer: what the carve, shore and banks follow.
+static func water_dist(x: float, z: float) -> float:
+	return minf(river_dist(x, z), canal_dist(x, z) * CANAL_K)
+
+
+static func bridge_at(x: float, z: float) -> int:
+	var p := Vector2(x, z)
+	for i in BRIDGES.size():
+		if (BRIDGES[i] as Rect2).has_point(p):
+			return i
+	return -1
+
+
+static func on_bridge(x: float, z: float) -> bool:
+	return bridge_at(x, z) >= 0
+
+
+## True on the town wall's line, except in a gate.
+static func wall_hit(x: float, z: float) -> bool:
+	var d := Vector2(x, z).distance_to(VILLAGE)
+	if absf(d - WALL_R) > WALL_HALF:
+		return false
+	var a := atan2(z - VILLAGE.y, x - VILLAGE.x)
+	for g in GATES:
+		if absf(angle_difference(a, float(g))) < GATE_HALF:
+			return false
+	return true
+
+
+static func is_water(x: float, z: float) -> bool:
+	if on_bridge(x, z):
+		return false
+	if water_dist(x, z) > 10.0 and lake_dist(x, z) > LAKE_R + 4.0:
+		return false
+	return height(x, z) < WATER_Y + 0.15
+
+
+static func road_dist(x: float, z: float) -> float:
+	var p := Vector2(x, z)
+	var best := 9999.0
+	for road in ROADS:
+		for i in road.size() - 1:
+			var a: Vector2 = road[i]
+			var b: Vector2 = road[i + 1]
+			var t := clampf((p - a).dot(b - a) / (b - a).length_squared(), 0.0, 1.0)
+			best = minf(best, p.distance_to(a + (b - a) * t))
+	return best
+
+
+static func biome(x: float, z: float) -> String:
+	var wx := x + 9.0 * sin(z * 0.06) + 5.0 * sin(z * 0.17 + 1.0)
+	var wz := z + 9.0 * sin(x * 0.055 + 2.0) + 5.0 * sin(x * 0.15)
+	if Vector2(x, z).distance_to(VILLAGE) < VILLAGE_R:
+		return "village"
+	var east := x > river_x(z) + 8.0
+	if east and wz < -128.0:
+		return "ruins"
+	if wz < -118.0 and absf(wx) < 100.0:
+		return "ashlands"
+	if east and wz < 62.0:
+		return "quarry"
+	if wx < -52.0 and wz < 66.0:
+		return "forest"
+	if wx < 4.0 and wz >= 66.0:
+		return "marsh"
+	return "meadow"
+
+
+static func height(x: float, z: float) -> float:
+	return height_in(x, z, biome(x, z))
+
+
+## height() for a point whose biome the caller already has.
+static func height_in(x: float, z: float, b: String) -> float:
+	var h := (sin(x * 0.045) * 0.9 + sin(z * 0.038 + 1.3) * 0.9 + sin((x + z) * 0.09) * 0.35) * 0.8 + 1.3
+	if b == "quarry":
+		h += 1.4 * sin(x * 0.12) * sin(z * 0.1) + 0.8
+	elif b == "marsh":
+		h = 0.35 + (h - 1.3) * 0.2
+	elif b == "ashlands":
+		h += 0.5 * sin(x * 0.2 + z * 0.13)
+
+	h = lerpf(0.8, h, smoothstep(VILLAGE_R - 14.0, VILLAGE_R + 16.0, Vector2(x, z).distance_to(VILLAGE)))
+	h = lerpf(0.8, h, smoothstep(6.0, 30.0, Vector2(x, z).distance_to(TOWER_GATE)))
+
+	h = lerpf(-1.9, h, smoothstep(3.0, 9.0, water_dist(x, z)))
+	h = lerpf(-2.1, h, smoothstep(LAKE_R - 6.0, LAKE_R + 3.0, lake_dist(x, z)))
+	return h
+
+
+static func walk_height(x: float, z: float) -> float:
+	var bi := bridge_at(x, z)
+	if bi == 0:
+		return 0.75
+	if bi > 0:
+		return maxf(height(x, z), 0.75)
+	return maxf(height(x, z), WATER_Y)
+
+
+static func ground_color(x: float, z: float) -> Color:
+	return ground_color_with(x, z, biome(x, z), road_segments_near(Rect2(x, z, 0, 0), 3.2))
+
+
+## The road segments, as [from, to] pairs, that come within `margin` of a box. A road
+## changes the ground colour only within 3.2 of it, so a chunk needs only these.
+static func road_segments_near(box: Rect2, margin: float) -> Array:
+	var out: Array = []
+	var lo := box.position - Vector2(margin, margin)
+	var hi := box.end + Vector2(margin, margin)
+	for road in ROADS:
+		for i in road.size() - 1:
+			var a: Vector2 = road[i]
+			var b: Vector2 = road[i + 1]
+			if maxf(a.x, b.x) < lo.x or minf(a.x, b.x) > hi.x or maxf(a.y, b.y) < lo.y or minf(a.y, b.y) > hi.y:
+				continue
+			out.append([a, b])
+	return out
+
+
+## ground_color() for a point whose biome the caller already has, with the road segments
+## that can matter (road_segments_near of a box holding the point and a margin of 3.2).
+static func ground_color_with(x: float, z: float, b: String, segs: Array) -> Color:
+	var c: Color = healed(b, BIOMES[b].ground)
+	var n := 0.5 + 0.5 * sin(x * 0.7 + sin(z * 0.9)) * sin(z * 0.6)
+	c = c.darkened(0.12 * n)
+	var p := Vector2(x, z)
+	var rd := 9999.0
+	for seg in segs:
+		var a: Vector2 = seg[0]
+		var d: Vector2 = seg[1] - a
+		var t := clampf((p - a).dot(d) / d.length_squared(), 0.0, 1.0)
+		rd = minf(rd, p.distance_to(a + d * t))
+	if rd < 3.2:
+		c = c.lerp(ROAD_COLOR, smoothstep(3.2, 1.2, rd))
+	var wd := minf(water_dist(x, z) - 5.0, lake_dist(x, z) - LAKE_R + 3.0)
+	if wd < 3.0:
+		c = c.lerp(SHORE_COLOR, smoothstep(3.0, 0.0, wd))
+	return Look.tint(c, "ground", false, b)
+
+
+static func foe_for(b: String, roll: float) -> String:
+	var info: Dictionary = BIOMES[b]
+	if info.has("alt") and roll < 0.32:
+		return info.alt
+	return info.foe
+
+
+static func region_of(foe_id: String) -> String:
+	for b in BIOMES:
+		if BIOMES[b].foe == foe_id or BIOMES[b].get("alt", "") == foe_id:
+			return BIOMES[b].name
+	return "the land"
+
+
+static func in_bounds(x: float, z: float) -> bool:
+	return absf(x) < X_MAX and z > Z_MIN and z < Z_MAX
+
+
+static func fish_at(x: float, z: float) -> String:
+	if lake_dist(x, z) < LAKE_R + 8.0:
+		return "pike"
+	return "cinderfish" if z < -110.0 else "trout"
+
+
+static func tree_at(x: float, z: float) -> String:
+	match biome(x, z):
+		"ashlands", "ruins": return "ashwood"
+		"forest": return "pine" if x < -120.0 else "oak"
+	return "oak"
+
+
+static func rock_at(x: float, z: float) -> String:
+	match biome(x, z):
+		"ashlands", "ruins": return "ember"
+		"quarry": return "iron" if x > 135.0 or z < -60.0 else "copper"
+	return "copper"
+
+
+static func herb_at(x: float, z: float) -> String:
+	match biome(x, z):
+		"ashlands", "ruins": return "ashbloom"
+		"marsh": return "bogroot"
+	return "marigold"

@@ -1,0 +1,311 @@
+extends Node
+
+var d: Duel
+var _bot_decided := false
+var _heavy_set := false
+var _slam_set := false
+
+## Golden Shots (tools/shots.js): `--golden=duel-mid` / `duel-hud` play a fixed fresh-save duel at a
+## slowed pace (fine time steps on a slow machine), then stop time at the same moment of the
+## enemy's first attack and print "GOLDEN ready <name>". duel-mid hides the HUD, duel-hud shows it
+## with the bars part way down.
+var golden := ""
+var _gname := ""
+var _g_set := false
+
+
+func _init(owner_duel: Duel) -> void:
+	d = owner_duel
+
+
+func _pvp_bot() -> void:
+	if Time.get_ticks_msec() < d.pvp_exec_until and d.pvp_net._pvp_cool <= 0.0 and d.p_state == Duel.PState.READY:
+		# The other player's posture is broken: execute, whatever the turn.
+		d.pvp_net._pvp_attack(["L", "R", "D", "U"].pick_random())
+	elif d.pvp_turn == "attack" and d.pvp_net._pvp_cool <= 0.0 and d.pvp_left > 0 and d.p_state == Duel.PState.READY and d.e_state != Duel.EState.WINDUP:
+		d.pvp_net._pvp_attack(["L", "R", "D", "U"].pick_random())
+	elif d.e_state == Duel.EState.WINDUP and d.e_timer <= d.window() * 0.6 and d.p_state == Duel.PState.READY and not _bot_decided:
+		_bot_decided = true
+		if randf() < 0.45 and d.cur_attack.dir != AttackDef.Dir.THRUST:
+			d.input_swipe([Vector2(-1, 0), Vector2(1, 0), Vector2(0, -1)][d.cur_attack.dir])
+	if d.e_state != Duel.EState.WINDUP:
+		_bot_decided = false
+
+
+func golden_begin(shot_name: String) -> void:
+	golden = shot_name
+	_gname = shot_name
+	Run.no_save = true
+	Run.title_seen = true
+	Run.data = Run.defaults()
+	Run.data.tutorial_done = true
+	Run.encounter = {"id": "test", "wild": "thrall"}
+	d._base_time = 0.5
+	seed(7)
+
+
+func _golden_tick() -> void:
+	if not d.started or d.cinematic > 0.0:
+		return
+	if not _g_set:
+		_g_set = true
+		if golden == "duel-hud":
+			d.p_hp = d.player_max_hp * 0.7
+			d.shield = d.shield_max * 0.8
+			d.e_hp = d.def.max_hp * 0.55
+			d.e_posture = 30.0
+	if d.e_state == Duel.EState.WINDUP and d.e_timer <= d.windup_total * 0.4:
+		d.hud.visible = _gname == "duel-hud"
+		Engine.time_scale = 0.0
+		golden = ""
+		for i in 8:
+			await RenderingServer.frame_post_draw
+		print("GOLDEN ready ", _gname)
+
+
+## Effects on show (fx.gd; tools/fx_shots.js): `--fxshow=cut` (or heavy, hurt, parry, perfect, break, slam,
+## death, bolt, frost, ward, hush, loot) holds the fight after its opening and plays the effect again 1.5 s after each stop;
+## play n stops time FXSTEP * (n - 1) s into the effect and prints "FXSHOW hold <n>": tools/fx_shots.js takes a strip.
+const Fx := preload("res://scripts/fx.gd")
+const FXSTEP := 0.05
+var fxshow := ""
+var _fx_next := 0
+var _fx_n := 0
+
+
+func fxshow_begin(what: String) -> void:
+	golden_begin("")
+	golden = ""
+	fxshow = what
+	d._base_time = 1.0
+
+
+func _fxshow_tick() -> void:
+	if not d.started or d.cinematic > 0.0 or d.e_state == Duel.EState.INTRO:
+		return
+	var now := Time.get_ticks_msec()
+	d._hold_until = now + 60000
+	if now < _fx_next:
+		return
+	_fx_next = now + 600000
+	_fx_n += 1
+	d.hud.visible = false
+	Fx.clear()
+	d.fx._restore_time()
+	d._base_time = 0.05
+	Engine.time_scale = 0.05
+	var foe := d.enemy.get_clash_point()
+	var hero := d.player.get_clash_point()
+	# Frame n stops time FXSTEP * (n - 1) seconds of game time after the effect starts and prints "FXSHOW hold n".
+	var n := _fx_n
+	var step: float = {"death": 0.14, "frost": 0.08, "ward": 0.08, "loot": 0.2, "slam": 0.07}.get(fxshow, FXSTEP)
+	d.get_tree().create_timer(step * float(n - 1) + 0.001).timeout.connect(func():
+		Engine.time_scale = 0.0
+		_fx_next = Time.get_ticks_msec() + 1500
+		print("FXSHOW hold ", n))
+	print("FXSHOW go ", _fx_n)
+	match fxshow:
+		"cut", "heavy":
+			var v := Vector2(1, -0.35) if _fx_n % 2 == 1 else Vector2(-1, -0.2)
+			d.player.play(&"slash", 1 if v.x > 0 else -1, 0.1)
+			d.enemy.play(&"hit", 1, 0.12)
+			d.fx.cel_cut(foe, v, fxshow == "heavy")
+		"hurt":
+			d.enemy.play(&"slash", 1, 0.1)
+			d.player.play(&"hit", 1, 0.15)
+			d.fx.cel_cut(hero, Vector2(-1, 0.25), false, true)
+		"parry", "perfect":
+			d.player.play(&"parry", 1)
+			Fx.parry(d, hero.lerp(foe, 0.6), fxshow == "perfect")
+			if fxshow == "perfect":
+				Fx.shockwave(d, d.fx.cel_feet(d.player).lerp(d.fx.cel_feet(d.enemy), 0.6), 1.6)
+		"break":
+			Fx.shockwave(d, d.fx.cel_feet(d.enemy), 2.2)
+			Fx.land_dust(d, d.fx.cel_feet(d.enemy), 0.8)
+		"slam":
+			var at := d.fx.cel_feet(d.enemy).lerp(d.fx.cel_feet(d.player), 0.5)
+			Fx.slam_warning(d, at, 1.6, 0.21)
+			d.get_tree().create_timer(0.21).timeout.connect(func(): Fx.slam_impact(d, at, 1.6))
+		"death":
+			d.fx.cel_cut(foe, Vector2(1, -0.3), true)
+			d.get_tree().create_timer(0.05).timeout.connect(func(): Fx.death_ash(d, d.fx.cel_feet(d.enemy)))
+		"bolt":
+			Fx.ember_bolt(d, hero + Vector3(0, 0.2, 0), foe)
+		"frost":
+			Fx.frost_bind(d, d.fx.cel_feet(d.enemy), 0.4)
+		"ward":
+			Fx.ward(d, d.fx.cel_feet(d.player), true)
+			d.get_tree().create_timer(0.3).timeout.connect(func(): Fx.ward(d, d.fx.cel_feet(d.player), false))
+		"hush":
+			Fx.hush(d, d.fx.cel_feet(d.enemy), 2.2)
+		"loot":
+			if _fx_n == 1:
+				var base := d.fx.cel_feet(d.enemy) + Vector3(0.6, 0, 0.9)
+				var i := 0
+				for r in ["common", "uncommon", "rare", "legendary"]:
+					Fx.loot_beam(d, base + Vector3(0.9 * i, 0, -0.5 * i), r)
+					i += 1
+
+
+func _take_shot_if_due() -> void:
+	if fxshow != "":
+		_fxshow_tick()
+		return
+	if golden != "":
+		_golden_tick()
+		return
+	if d._shot_path == "":
+		return
+	if d._shot_when in ["tell", "panel", "riposte"]:
+		_read_shot()
+		return
+	var due := false
+	match d._shot_when:
+		"title": due = d._t > 1.0
+		"open": due = d.e_state == Duel.EState.OPEN and d.hit_combo >= 2
+		"result": due = (d.result == "win" or d.result == "lose") and d.hud._result_age > 1.6
+		_: due = d.e_state == Duel.EState.WINDUP and d.e_timer <= 0.6
+	if d._shot_when == "open" and d.e_state == Duel.EState.WINDUP and d.e_timer < 0.15:
+		d.input_swipe([Vector2(-1, 0), Vector2(1, 0), Vector2(0, -1), Vector2.ZERO][d.cur_attack.dir])
+	if d._shot_when == "open" and d.e_state == Duel.EState.OPEN:
+		d.input_swipe(Vector2([-1, 1][d.hit_combo % 2], 0))
+	if d._shot_when == "result" and d.result == "":
+		d._damage_enemy(9999.0)
+		if d.e_state == Duel.EState.FINISHER:
+			d._finish()
+	if due:
+		var path := d._shot_path
+		d._shot_path = ""
+		if "--g3empty" in OS.get_cmdline_user_args():
+			# Lane G3 (tools/g3_shots.js): freeze, say "G3SHOT full" for the picture, wait for the page to ask, hide both fighters
+			# (and so their shadows) and say "G3SHOT empty": the same frame without them, to measure the ground behind them.
+			Engine.time_scale = 0.0
+			d.hud.visible = "--g3hud" in OS.get_cmdline_user_args()  # debug (lane B1): keep the HUD in the frozen frame
+			for i in 3:
+				await RenderingServer.frame_post_draw
+			print("G3SHOT full")
+			var guard := 0
+			while guard < 6000 and OS.has_feature("web") and int(JavaScriptBridge.eval("window.__g3_hide ? 1 : 0", true)) == 0:
+				guard += 1
+				await RenderingServer.frame_post_draw
+			d.player.visible = false
+			for f in d.foes:
+				f.node.visible = false
+			for i in 4:
+				await RenderingServer.frame_post_draw
+			print("G3SHOT empty")
+			return
+		await RenderingServer.frame_post_draw
+		await RenderingServer.frame_post_draw
+		d.get_viewport().get_texture().get_image().save_png(path)
+		d.get_tree().quit()
+
+
+## Pictures of the readable parry (7 Dec): `--shot=x --shot-when=tell|panel|riposte` against a plain attack. tell: the
+## arrow just after the window opens; panel: a perfect parry's red panel, held; riposte: the counter arrow after it.
+## Prints DUELSHOT <when> and freezes the duel, for the page to take the picture.
+func _read_shot() -> void:
+	var w := d._shot_when
+	if "--calm" in OS.get_cmdline_user_args():
+		Run.data["calm"] = true
+	if d.e_state == Duel.EState.WINDUP and (d.cur_attack.dir != AttackDef.Dir.THRUST or d.shot() != "") and not d.cur_attack.feint:
+		if w == "tell" and d.e_timer <= d.window() * 0.92:
+			_freeze_for_shot(w)
+		elif w != "tell" and d.e_timer <= d.window() and d.p_state == Duel.PState.READY:
+			d.e_timer = minf(d.e_timer, d.perfect_window() * 0.5)
+			d.input_swipe((Vector2(0, -1) if d.shot() != "" else [Vector2(-1, 0), Vector2(1, 0), Vector2(0, -1)][d.cur_attack.dir]) * 100.0)
+			if w == "panel" and d.panel != null and d.panel.on:
+				d.panel._token += 1  # keep it up
+				_freeze_for_shot(w)
+	elif w == "riposte" and d.riposte != "" and (d.panel == null or not d.panel.on) and d.e_state == Duel.EState.OPEN:
+		_freeze_for_shot(w)
+
+
+func _freeze_for_shot(w: String) -> void:
+	d._shot_path = ""
+	d._hold_until = Time.get_ticks_msec() + 60000
+	d.fx._restore_time()
+	Engine.time_scale = 0.0
+	await RenderingServer.frame_post_draw
+	await RenderingServer.frame_post_draw
+	print("DUELSHOT " + w)
+
+
+## Test aid for looking at a moment in screenshots: `--hold=exec,fin,stun,push` stops the
+## game's logic for 5 s of real time when the posture bar fills, when the killing blow
+## lands and (push) freezes everything just after the deciding swipe. Prints DUELHOLD <what>.
+func _hold_check() -> void:
+	if d._hold_for.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	if "exec" in d._hold_for and d.e_state == Duel.EState.OPEN and d.open_reason == "posture":
+		d._hold_for.remove_at(d._hold_for.find("exec"))
+		d._hold_until = now + 9000
+		print("DUELHOLD exec")
+	elif "fin" in d._hold_for and d.e_state == Duel.EState.FINISHER:
+		d._hold_for.remove_at(d._hold_for.find("fin"))
+		d._hold_until = now + 9000
+		print("DUELHOLD fin")
+	elif "push" in d._hold_for and d.e_state == Duel.EState.DEAD:
+		d._hold_for.remove_at(d._hold_for.find("push"))
+		d.get_tree().create_timer(0.7, true, false, true).timeout.connect(func():
+			d.fx._restore_time()
+			Engine.time_scale = 0.0
+			print("DUELHOLD push"))
+
+
+## Called at the moment something happens that a test may want to look at.
+func hold_now(what: String) -> void:
+	if what in d._hold_for:
+		d._hold_for.remove_at(d._hold_for.find(what))
+		d._hold_until = Time.get_ticks_msec() + 9000
+		print("DUELHOLD ", what)
+
+
+func _tick_bot() -> void:
+	if d._bot == "idle" or not d.pvp.is_empty():
+		return
+	if not _heavy_set and "--heavy" in OS.get_cmdline_user_args():
+		# Test aid (duel-lock): the foe only swings heavy overheads, so a blade lock comes every time.
+		_heavy_set = true
+		d.def.combos = [[AttackDef.make(AttackDef.Dir.OVER, 1.2, 15.0, "h")]]
+	if not _slam_set and "--slam" in OS.get_cmdline_user_args():
+		# Test aid (duel-slam): the foe only leaps and slams, so the bot must dodge every blow.
+		_slam_set = true
+		d.def.combos = [[AttackDef.make(AttackDef.Dir.THRUST, 1.4, 15.0, "hs")]]
+		d.def.enraged_combos = []
+	if d.p_hp < d.player_max_hp * 0.4:
+		d.input_potion()
+	if d.mana >= 100.0:
+		d.input_spell()
+	if d.shots > 0 and d.e_state == Duel.EState.WINDUP and d.cur_attack.dir == AttackDef.Dir.THRUST and d.e_timer < 0.4:
+		d.input_ranged()
+	if d._bot == "block":
+		if not d.blocking:
+			d.input_block(true)
+		return
+	if d.super_meter >= 100.0:
+		d.input_super()
+	for o in d.others:
+		if float(o.tell) > 0.0 and float(o.tell) < 0.12 and d.p_state == Duel.PState.READY:
+			d.input_dodge(1)
+			return
+	match d.e_state:
+		Duel.EState.WINDUP:
+			var dd := d.cur_attack.dir
+			if d._bot == "perfect" and d.shot() != "" and d.e_timer <= d.window() and d._feint_hold <= 0.0 and d.p_state == Duel.PState.READY:
+				# Test bot: sends every shot back (a swipe up inside the perfect window).
+				d.e_timer = minf(d.e_timer, d.perfect_window() * 0.5)
+				d.input_swipe(Vector2(0, -1))
+			elif d._bot == "dodge" or dd == AttackDef.Dir.THRUST:
+				if d.e_timer <= 0.12 and d._feint_hold <= 0.0:
+					d.input_dodge(1 if dd == AttackDef.Dir.LEFT else -1)
+			elif d._bot == "perfect" and d.e_timer <= d.window() and d._feint_hold <= 0.0 and d.p_state == Duel.PState.READY:
+				# Test bot: lands every parry inside the perfect window (the plain bot almost never does).
+				d.e_timer = minf(d.e_timer, d.perfect_window() * 0.5)
+				d.input_swipe([Vector2(-1, 0), Vector2(1, 0), Vector2(0, -1)][dd])
+			elif d._bot != "perfect" and d.e_timer <= d.window() * 0.6 and d._feint_hold <= 0.0 and d.p_state == Duel.PState.READY:
+				d.input_swipe([Vector2(-1, 0), Vector2(1, 0), Vector2(0, -1)][dd])
+		Duel.EState.OPEN, Duel.EState.FINISHER:
+			if d.p_state == Duel.PState.READY:
+				d.input_swipe(Vector2([-1, 1][d.hit_combo % 2], 0.2))

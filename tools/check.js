@@ -1,0 +1,2012 @@
+#!/usr/bin/env node
+// Run the game's built-in bots as pass/fail scenarios in headless Chromium.
+//
+//   node tools/check.js                 run every scenario
+//   node tools/check.js load pvp        run only the scenarios whose names start with these
+//   node tools/check.js --quick         the quick tier (about 5 minutes): what every PR runs; the full run is for releases
+//   node tools/check.js --list          list the scenarios
+//   node tools/check.js --probe "--autoplay=x --wild=thrall"
+//                                       run one client with those game args and print its console
+//
+// Environment: PIN_UPDATE=1 rewrites tools/pins/*.json from this build (the `pin-` scenarios), BUDGET_PRINT=1 prints the
+// `budget` scenario's readings in the shape of its limits table, BUDGET_ONLY=download skips its browser part,
+// AG_LOOK=classic runs every client in the look before Build 22 (?look=classic; the default is the cel look since Build 26, AG_LOOK=a plain Cinderlight) and AG_RIG=0
+// draws Cinderlight on the old primitive figures (?rig=0), for measuring one against the other,
+// AG_QUALITY=safe|full plays every client at that level, SOAK_CYCLES=N lengthens `perf-soak`.
+//
+// Options: --jobs=N (scenarios run at once, default 1), --verbose (print every game
+// console line), --viewport=WxH (default 320x180), --dpr=N (device pixel ratio, default 1), --timeout=SECONDS (probe length), --shots=DIR (probe).
+//
+// Needs Playwright with Chromium (as smoke.js) and, for the relay,
+// `npm install` in tools/ (aedes and ws). Uses software WebGL, so the game runs
+// at a few frames a second; the full run takes 8-9 minutes (--jobs=2 or 3
+// is only a little faster: the machine is CPU-bound).
+//
+// Every client is its own browser with an empty profile (so an empty save), and
+// every client is pointed at a local MQTT relay, never the public ones, so a
+// check cannot put bots into the live shared world.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.resolve(__dirname, '..');
+
+let chromium;
+let Aedes;
+let WebSocketServer;
+let createWebSocketStream;
+try {
+  ({ chromium } = require('playwright'));
+} catch (e) {
+  console.error('check.js needs Playwright with Chromium (npm i -g playwright && npx playwright install chromium).');
+  process.exit(2);
+}
+// aedes is an ES module, so it is loaded with import() (works on any recent Node).
+async function loadRelayPackages() {
+  try {
+    ({ Aedes } = await import('aedes'));
+    ({ WebSocketServer, createWebSocketStream } = require('ws'));
+  } catch (e) {
+    console.error('check.js needs the relay packages: run `npm install` in tools/ first.');
+    process.exit(2);
+  }
+}
+
+const opts = { dpr: 1, jobs: 1, rig: false, verbose: false, viewport: '320x180', timeout: 300, probe: null, list: false };
+const names = [];
+for (let i = 2; i < process.argv.length; i++) {
+  const a = process.argv[i];
+  if (a === '--verbose') opts.verbose = true;
+  else if (a === '--list') opts.list = true;
+  else if (a === '--quick') opts.quick = true;
+  else if (a === '--rig') { /* since Build 22 the rig is the default: accepted and ignored */ }
+  else if (a === '--probe') opts.probe = process.argv[++i] || '';
+  else if (a.startsWith('--jobs=')) opts.jobs = Math.max(1, Number(a.slice(7)));
+  else if (a.startsWith('--shots=')) opts.shots = a.slice(8);
+  else if (a.startsWith('--viewport=')) opts.viewport = a.slice(11);
+  else if (a.startsWith('--timeout=')) opts.timeout = Number(a.slice(10));
+  else if (a.startsWith('--dpr=')) opts.dpr = Number(a.slice(6));
+  else if (a.startsWith('-')) { console.error(`unknown option ${a}`); process.exit(2); }
+  else names.push(a);
+}
+const [VW, VH] = opts.viewport.split('x').map(Number);
+
+// ---------------------------------------------------------------- servers
+
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4' };
+
+// Serves the repo root. Each `arg=` query parameter on index.html becomes one
+// game user arg, written into GODOT_CONFIG by this server (not by the browser,
+// so the page stays on a plain local origin and may reach a local relay).
+function startStatic() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    let rel = decodeURIComponent(url.pathname);
+    if (rel === '/') rel = '/index.html';
+    const file = path.join(ROOT, path.normalize(rel));
+    if (!file.startsWith(ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      res.writeHead(404).end();
+      return;
+    }
+    const type = TYPES[path.extname(file)] || 'application/octet-stream';
+    if (path.basename(file) === 'index.html') {
+      const args = url.searchParams.getAll('arg');
+      let html = fs.readFileSync(file, 'utf8');
+      if (args.length) {
+        if (!html.includes('"args":[]')) {
+          res.writeHead(500).end('index.html no longer has "args":[] in GODOT_CONFIG; update tools/check.js');
+          return;
+        }
+        html = html.replace('"args":[]', `"args":${JSON.stringify(['--', ...args])}`);
+      }
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' }).end(html);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': type });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => server.close(),
+  })));
+}
+
+// An MQTT broker over WebSocket that counts the direct messages ("k" values) passing through.
+async function startRelay() {
+  const broker = await Aedes.createBroker();
+  const counts = {};
+  const log = [];
+  const t0 = Date.now();
+  broker.on('publish', (packet, client) => {
+    if (!client || !packet.topic.includes('/c/')) return;
+    try {
+      const m = JSON.parse(packet.payload.toString());
+      const k = m.k;
+      counts[k] = (counts[k] || 0) + 1;
+      log.push({ t: (Date.now() - t0) / 1000, k, o: m.o, from: String(m.from), mid: m.mid });
+    } catch (e) { /* not a game message */ }
+  });
+  const server = http.createServer();
+  const wss = new WebSocketServer({ server, handleProtocols: (p) => (p.has('mqtt') ? 'mqtt' : false) });
+  wss.on('connection', (ws) => broker.handle(createWebSocketStream(ws)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `ws://127.0.0.1:${server.address().port}`,
+    counts,
+    log,
+    close: async () => {
+      for (const c of wss.clients) c.terminate();
+      wss.close();
+      server.close();
+      await new Promise((r) => broker.close(r));
+    },
+  };
+}
+
+// ---------------------------------------------------------------- clients
+
+const GL = ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+// Precise performance.memory and a gc() the soak bot calls before it reads the JS heap (no effect on play).
+const MEMFLAGS = ['--enable-precise-memory-info', '--js-flags=--expose-gc'];
+// Sound running as on a phone after its first tap. Without it the page's audio context stays suspended, no
+// sound ever ends, and the engine keeps a copy of every sound played (a headless artifact, not the game's).
+const AUDIO_ON = ['--autoplay-policy=no-user-gesture-required'];
+
+// Finer wasm heap reading than the 16 MB memory size. The engine (part0-2.wasm, stock Godot 4.5.2) allocates with
+// emscripten's dlmalloc and exports `malloc`; the first `i32.const X; i32.load` in malloc's body reads
+// gm->smallmap, so X is the address of dlmalloc's malloc_state. Found once per run from the wasm file itself (no
+// hard-coded address); null if the pattern is not there (another engine build), and the columns then read '-'.
+let _gmAddr;
+function dlmallocStateAddr() {
+  if (_gmAddr !== undefined) return _gmAddr;
+  _gmAddr = null;
+  try {
+    const b = Buffer.concat(['e452-part0.wasm', 'e452-part1.wasm', 'e452-part2.wasm'].map((f) => fs.readFileSync(path.join(ROOT, f))));
+    let p = 8;
+    const u = () => { let r = 0, s = 0, x; do { x = b[p++]; r += (x & 0x7f) * 2 ** s; s += 7; } while (x & 0x80); return r; };
+    const sl = () => { let r = 0, s = 0, x; do { x = b[p++]; r |= (x & 0x7f) << s; s += 7; } while (x & 0x80); if (s < 32 && (x & 0x40)) r |= -1 << s; return r; };
+    let nimp = 0, mallocIx = -1, code = -1;
+    while (p < b.length) {
+      const id = b[p++]; const len = u(); const st = p;
+      if (id === 2) {
+        const n = u();
+        for (let i = 0; i < n; i++) {
+          for (let t = 0; t < 2; t++) { const l = u(); p += l; }
+          const k = b[p++];
+          if (k === 0) { u(); nimp++; } else if (k === 1) { p++; const f = u(); u(); if (f & 1) u(); } else if (k === 2) { const f = u(); u(); if (f & 1) u(); } else if (k === 3) p += 2;
+        }
+      } else if (id === 7) {
+        const n = u();
+        for (let i = 0; i < n; i++) { const l = u(); const nm = b.toString('latin1', p, p + l); p += l; const k = b[p++]; const ix = u(); if (k === 0 && nm === 'malloc') mallocIx = ix; }
+      } else if (id === 10) code = st;
+      p = st + len;
+    }
+    if (code < 0) return _gmAddr;
+    // Engines that do not export malloc (Godot 4.7's web build): the one function body with dlmalloc's prologue (a stack
+    // frame, then `if (bytes <= 244)` reading gm->smallmap) is the same function the export named in 4.4 and 4.5.
+    let target = mallocIx >= 0 ? mallocIx - nimp : -1;
+    p = code;
+    const n = u();
+    if (target < 0) {
+      const hits = [];
+      for (let i = 0; i < n; i++) { const sz = u(); const st = p; if (/^01..7f230041106b22..2400(0240)+200041f4014d0440/.test(b.slice(st, st + 48).toString('hex'))) hits.push(i); p = st + sz; }
+      if (hits.length !== 1) return _gmAddr;
+      target = hits[0];
+      p = code; u();
+    }
+    for (let i = 0; i < n; i++) {
+      const sz = u(); const st = p;
+      if (i === target) {
+        const nl = u(); for (let j = 0; j < nl; j++) { u(); p++; }
+        // Only the opcodes that occur before the first load in dlmalloc's prologue need decoding.
+        for (let k = 0; k < 200 && p < st + sz; k++) {
+          const op = b[p++];
+          if (op === 0x41) { const v = sl(); if (b[p] === 0x28 && v > 1024) { _gmAddr = v; break; } }
+          else if (op >= 0x20 && op <= 0x24) u();
+          else if (op >= 0x02 && op <= 0x04) { if (b[p] === 0x40 || b[p] >= 0x7b) p++; else sl(); }
+          else if (op === 0x0c || op === 0x0d) u();
+          else if (op >= 0x28 && op <= 0x3e) { u(); u(); }
+          else if (op >= 0x45 && op <= 0xc4) { /* no immediates */ }
+          else break;
+        }
+        break;
+      }
+      p = st + sz;
+    }
+  } catch (e) { /* no engine files: columns read '-' */ }
+  return _gmAddr;
+}
+// Page side: window.__agm() walks dlmalloc's chunks as mallinfo() does and returns "mfp=... mused=... mfree=...":
+// mfp the bytes malloc has taken from sbrk (the real top of the heap, against the memory size in 16 MB steps), mused the
+// bytes in live allocations, mfree the free bytes inside that (top chunk included), mnfree the free chunk count.
+// Read-only: it never calls into the engine. Layout: dlmalloc 2.8.6 malloc_state, 32-bit, no locks (emscripten).
+function mallinfoInit(gm) {
+  let mem = null;
+  try {
+    const P = WebAssembly.Memory.prototype, d = Object.getOwnPropertyDescriptor(P, 'buffer');
+    if (d && d.get) Object.defineProperty(P, 'buffer', { configurable: true, get() { mem = this; return d.get.call(this); } });
+  } catch (e) { /* no reading */ }
+  // Debug (soak --soak-hist): in-use chunks of the given sizes, e.g. __agmCount([8200, 6152]) -> "8200:12,6152:12".
+  window.__agmCount = function (sizes) {
+    try {
+      if (!mem || !gm) return '';
+      const H = new Uint32Array(mem.buffer);
+      const at = (a) => H[a >>> 2];
+      const top = at(gm + 24);
+      const n = {};
+      for (const z of sizes) n[z] = 0;
+      for (let s = gm + 448, guard = 0; s && guard < 64; s = at(s + 8), guard++) {
+        const base = at(s), size = at(s + 4);
+        if (!base) break;
+        let q = base + ((8 - ((base + 8) & 7)) & 7);
+        while (q >= base && q < base + size && q !== top) {
+          const head = at(q + 4);
+          if (head === 7) break;
+          const sz = head & ~7;
+          if (sz < 16) return '';
+          if ((head & 2) && sz in n) n[sz]++;
+          q += sz;
+        }
+      }
+      return sizes.map((z) => `${z}:${n[z]}`).join(',');
+    } catch (e) { return ''; }
+  };
+  // Debug: the newest in-use chunk of `size`, its first entries, and what the words in them point at (chunk size, text).
+  window.__agmPeek = function (size, stride, n) {
+    try {
+      const H = new Uint32Array(mem.buffer), B = new Uint8Array(mem.buffer), L = H.length * 4;
+      const at = (a) => H[a >>> 2];
+      const top = at(gm + 24);
+      let last = 0, lastPrev = [];
+      const starts = [];
+      for (let s = gm + 448, guard = 0; s && guard < 64; s = at(s + 8), guard++) {
+        const base = at(s), sz0 = at(s + 4);
+        if (!base) break;
+        let q = base + ((8 - ((base + 8) & 7)) & 7);
+        while (q >= base && q < base + sz0 && q !== top) {
+          const head = at(q + 4);
+          if (head === 7) break;
+          const sz = head & ~7;
+          if (sz < 16) return 'bad';
+          starts.push(q);
+          if ((head & 2) && sz === size) last = q;
+          q += sz;
+        }
+      }
+      if (!last) return 'none';
+      // chunk containing address a: binary search in starts
+      const owner = (a) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= a) lo = m; else hi = m - 1; } return starts[lo]; };
+      const txt = (a, k) => { let t = ''; for (let i = 0; i < k; i++) { const x = B[a + i]; t += x >= 32 && x < 127 ? String.fromCharCode(x) : '.'; } return t; };
+      const out = [`chunk@${last}`];
+      for (let e = 0; e < n; e++) {
+        const ea = last + 8 + e * stride;
+        const words = [];
+        for (let w = 0; w < stride / 4; w++) words.push(at(ea + w * 4));
+        const desc = words.map((v) => {
+          if (v > 65536 && v < L) { const c = owner(v); const csz = at(c + 4) & ~7; return `${v.toString(16)}[in ${csz}B+${v - c - 8}: ${txt(c + 8, 48)} | ${Array.from({ length: 8 }, (_, i) => at(c + 8 + i * 4).toString(16)).join(',')}]`; }
+          return v.toString(16);
+        });
+        out.push(`e${e}: ` + desc.join(' ; '));
+      }
+      return out.join(' || ');
+    } catch (e) { return 'err ' + e; }
+  };
+  window.__agm = function () {
+    try {
+      if (!mem || !gm) return '';
+      const H = new Uint32Array(mem.buffer), L = H.length * 4;
+      const at = (a) => H[a >>> 2];
+      const topsize = at(gm + 12), least = at(gm + 16), top = at(gm + 24), footprint = at(gm + 432), maxfp = at(gm + 436);
+      if (!top || top < least || top >= L || footprint > L) return '';
+      let mfree = topsize + 40, nfree = 1; // TOP_FOOT_SIZE is 40 on wasm32
+      for (let s = gm + 448, guard = 0; s && guard < 64; s = at(s + 8), guard++) {
+        const base = at(s), size = at(s + 4);
+        if (!base) break;
+        let q = base + ((8 - ((base + 8) & 7)) & 7);
+        while (q >= base && q < base + size && q !== top) {
+          const head = at(q + 4);
+          if (head === 7) break; // fencepost
+          const sz = head & ~7;
+          if (sz < 16) return ''; // not a heap we understand
+          if (!(head & 2)) { mfree += sz; nfree++; }
+          q += sz;
+        }
+      }
+      if (window.__agmHist) {
+        // Debug (soak --soak-hist): in-use chunks by exact size, for finding what grows.
+        const h = {};
+        for (let s = gm + 448, guard = 0; s && guard < 64; s = at(s + 8), guard++) {
+          const base = at(s), size = at(s + 4);
+          if (!base) break;
+          let q = base + ((8 - ((base + 8) & 7)) & 7);
+          while (q >= base && q < base + size && q !== top) {
+            const head = at(q + 4);
+            if (head === 7) break;
+            const sz = head & ~7;
+            if (head & 2) h[sz] = (h[sz] || 0) + 1;
+            q += sz;
+          }
+        }
+        window.__agmLast = h;
+      }
+      return `mfp=${footprint} mmax=${maxfp} mused=${footprint - mfree} mfree=${mfree} mnfree=${nfree}`;
+    } catch (e) { return ''; }
+  };
+}
+
+class Client {
+  constructor(label, view = null) {
+    this.label = label;
+    this.view = view || { width: VW, height: VH, dpr: opts.dpr };
+    this.lines = [];
+    this.errors = [];
+    this.t0 = Date.now();
+    this.seed = null;
+    // Once this pattern is seen the bot is done and quits; errors from the engine
+    // shutting down after that are not the build's.
+    this.stopRe = null;
+    this.done = false;
+  }
+
+  async start(base, gameArgs, relays) {
+    this.browser = await chromium.launch({ args: [...GL, ...MEMFLAGS, ...(this.view.audio || process.env.SOAK_AUDIO ? AUDIO_ON : [])] });
+    // newPage on a fresh browser is a fresh profile: no save, no localStorage.
+    this.page = await this.browser.newPage({ viewport: { width: this.view.width, height: this.view.height }, deviceScaleFactor: this.view.dpr });
+    this.page.on('pageerror', (e) => { if (!this.done) this.errors.push(String(e).slice(0, 400)); });
+    this.page.on('crash', () => { if (!this.done) this.errors.push('page crashed'); });
+    this.page.on('console', (m) => {
+      let text = m.text();
+      if (/^SOAK (cycle|phase)=/.test(text)) {
+        const mem = chromeMemory();
+        text = `${text} pss_renderer=${mem.renderer || 0} pss_gpu=${mem['gpu-process'] || 0}`;
+      }
+      this.lines.push(text);
+      const wasDone = this.done;
+      if (this.stopRe && this.stopRe.test(text)) this.done = true;
+      if (opts.verbose && !/^Blocked call to navigator\.vibrate|^The AudioContext/.test(text)) console.log(`  [${this.label} ${((Date.now() - this.t0) / 1000).toFixed(0)}s] ${text.slice(0, /^SOAK/.test(text) ? 50000 : 200)}`);
+      // Noise that is the browser's business: an unreachable relay, and vibration before a tap.
+      if (wasDone) return;
+      if (/^WebSocket connection to|^Blocked call to navigator\.vibrate/.test(text)) return;
+      if (m.type() === 'error' || /SCRIPT ERROR|Parse Error/.test(text)) this.errors.push(text.slice(0, 400));
+    });
+    await this.page.addInitScript(mallinfoInit, dlmallocStateAddr());
+    // A save (JSON text) put in localStorage before the game boots, for scenarios that start from a fixture.
+    if (this.seed) await this.page.addInitScript((t) => { if (!localStorage.getItem('ashgrave_save_v1')) localStorage.setItem('ashgrave_save_v1', t); }, this.seed);
+    const q = new URLSearchParams();
+    if (relays.length) q.set('relay', relays.join(','));
+    // ?quality=safe|full for this session (a client's own .quality, else AG_QUALITY for every client).
+    const quality = this.quality || process.env.AG_QUALITY;
+    if (quality) q.set('quality', quality);
+    // AG_LOOK=classic|b|c runs every client in that look (?look=; docs/ART_BIBLE.md), AG_RIG=0 without the rig, for
+    // measuring with `budget`. A client's own .look wins (the `classic` scenario).
+    const look = this.look || process.env.AG_LOOK;
+    if (look) q.set('look', look);
+    if (process.env.AG_RIG) q.set('rig', process.env.AG_RIG);
+    for (const a of gameArgs) q.append('arg', a);
+    this.t0 = Date.now();
+    await this.page.goto(`${base}/index.html?${q}`);
+  }
+
+  find(re) { return this.lines.find((l) => re.test(l)); }
+
+  async close() {
+    if (!this.browser) return;
+    await this.browser.close().catch(() => {});
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Proportional memory (Pss, bytes) of this harness's Chromium processes by type, read from /proc
+// (Linux only; {} elsewhere). With software WebGL the GPU process holds what a phone keeps in video memory.
+function chromeMemory() {
+  const out = {};
+  try {
+    const kids = {};
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const st = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+        const ppid = Number(st.slice(st.lastIndexOf(')') + 2).split(' ')[1]);
+        (kids[ppid] = kids[ppid] || []).push(Number(d));
+      } catch (e) { /* gone */ }
+    }
+    const stack = [process.pid];
+    while (stack.length) {
+      const p = stack.pop();
+      for (const k of kids[p] || []) {
+        stack.push(k);
+        try {
+          const cmd = fs.readFileSync(`/proc/${k}/cmdline`, 'utf8');
+          if (!/chrom/i.test(cmd)) continue;
+          const m = /--type=([\w-]+)/.exec(cmd);
+          const type = m ? m[1] : 'browser';
+          const pss = /^Pss:\s+(\d+) kB/m.exec(fs.readFileSync(`/proc/${k}/smaps_rollup`, 'utf8'));
+          if (pss) out[type] = (out[type] || 0) + Number(pss[1]) * 1024;
+        } catch (e) { /* gone */ }
+      }
+    }
+  } catch (e) { /* not Linux */ }
+  return out;
+}
+
+// Resolves 'ok' when done() is true, 'error' as soon as any client reports a
+// script error, or 'timeout'.
+async function waitUntil(clients, done, seconds) {
+  const end = Date.now() + seconds * 1000;
+  while (Date.now() < end) {
+    if (clients.some((c) => c.errors.length)) return 'error';
+    if (done()) return 'ok';
+    await sleep(250);
+  }
+  return done() ? 'ok' : 'timeout';
+}
+
+// ---------------------------------------------------------------- scenarios
+
+// Each scenario: run(ctx) returns {ok, notes[]}. ctx has base (page server),
+// newRelay(), and client(label).
+const scenarios = [];
+// `--quick`: the checks that catch most breakage in about 5 minutes (load, fights, the pins, download size, two-player,
+// the figures and the fallback look). Names given with --quick are run as well.
+const QUICK = ['load', 'duel-win', 'duel-loss', 'duel-deflect', 'duel-lock', 'duel-slam', 'duel-pack', 'pin-content', 'pin-figures',
+  'pin-hud', 'pin-scenes', 'budget', 'pvp', 'rig', 'classic'];
+function scenario(name, describe, run, slow = false) { scenarios.push({ name, describe, run, slow }); }
+
+function errorNotes(clients) {
+  const notes = [];
+  for (const c of clients) for (const e of c.errors.slice(0, 3)) notes.push(`${c.label}: script error: ${e}`);
+  return notes;
+}
+
+// Run one client with the given game args until a line matching `finish`
+// appears (or `fail` does, or time runs out). `verify(lines)` may return a
+// string describing what is wrong with what it printed.
+async function solo(ctx, { args, finish, fail, seconds, verify, heroIsRig }) {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = finish;
+  await c.start(ctx.base, args, [relay.url]);
+  const r = await waitUntil([c], () => c.find(finish) || (fail && c.find(fail)), seconds);
+  const notes = errorNotes([c]);
+  let ok = r === 'ok';
+  if (r === 'timeout') notes.push(`no line matching ${finish} within ${seconds}s`);
+  if (ok && fail && c.find(fail)) { ok = false; notes.push(`saw: ${c.find(fail)}`); }
+  if (ok) {
+    const problem = verify && verify(c.lines);
+    if (problem) { ok = false; notes.push(problem); }
+  }
+  if (ok && heroIsRig) {
+    // The hero must BE the rig (a pack without the rig assets would quietly show the primitive hero).
+    const hl = c.lines.filter((l) => /^(LAND|WORLD) /.test(l));
+    const bad = hl.find((l) => !/ hero=rig\b/.test(l));
+    if (!hl.length || bad) { ok = false; notes.push(`the hero is not the rig: ${bad || 'no LAND/WORLD line'}`); }
+  }
+  notes.push(...c.lines.filter((l) => GAME_LINE.test(l)).slice(-3).map((l) => `saw: ${l.slice(0, 150)}`));
+  return { ok, notes };
+}
+
+const GAME_LINE = /^(LAND|WORLD|HERO|TOUR|RESULT|GATHER|PVP|ACT1|ACT2|QSAVE)/;
+const lineOf = (lines, re) => lines.find((l) => re.test(l));
+
+// ---- 1. load
+
+scenario('load', 'title screen loads and the world builds (bot idles in it), no script errors', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const notes = [];
+  // Plain page, as a player gets it: boot, tap past the title, picture must not be blank.
+  const plain = await ctx.client('plain');
+  await plain.start(ctx.base, [], [relay.url]);
+  await sleep(16000);
+  for (let i = 0; i < 2; i++) {
+    await plain.page.mouse.click(VW / 2, VH * 0.6);
+    await sleep(3000);
+  }
+  const shot = await plain.page.screenshot();
+  notes.push(...errorNotes([plain]));
+  if (plain.errors.length === 0 && shot.length < 3000) notes.push(`screen looks blank (${shot.length} byte screenshot)`);
+  await plain.close();
+  if (notes.length) return { ok: false, notes };
+  // Same page, but the pvp_a bot: the world builds without a title and says so.
+  return solo(ctx, { args: ['--autoplay=pvp_a'], finish: /^LAND /, seconds: 60, heroIsRig: true });
+});
+
+// ---- 2. solo duels
+
+const expectResult = (re) => (lines) => {
+  const l = lineOf(lines, /^RESULT /);
+  return re.test(l) ? null : `expected ${re}, got: ${l}`;
+};
+
+scenario('duel-win', 'a bot beats a Field Thrall in a standalone duel', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--wild=thrall'], finish: /^RESULT /, seconds: 120,
+  verify: expectResult(/^RESULT win Field Thrall .* foes=1$/),
+}));
+
+scenario('duel-loss', 'an idle bot loses a standalone duel', (ctx) => solo(ctx, {
+  args: ['--autoplay=idle', '--wild=thrall'], finish: /^RESULT /, seconds: 120,
+  verify: expectResult(/^RESULT lose Field Thrall .* foes=0$/),
+}));
+
+scenario('duel-gear', 'a bot with bow, spell and skills beats a bandit', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--wild=bandit', '--equip=hunters_bow,ember_bolt', '--skills=20'], finish: /^RESULT /, seconds: 150,
+  verify: expectResult(/^RESULT win Gibbet Wood Bandit /),
+}));
+
+scenario('duel-deflect', 'a bot sends an archer\'s arrows back (perfect deflects) and wins', (ctx) => solo(ctx, {
+  args: ['--autoplay=perfect', '--wild=poacher', '--skills=20'], finish: /^RESULT /, seconds: 150,
+  verify: expectResult(/^RESULT win .* perfect=[1-9]\d* .* hits_taken=0 /),
+}));
+
+scenario('duel-lock', 'a guardian\'s heavy blow, parried, binds the blades; the bot drags and overpowers it, and wins', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--kind=guardian', '--floor=3', '--skills=20', '--heavy'], finish: /^RESULT /, seconds: 200,
+  verify: (lines) => (lines.some((l) => /^LOCK won/.test(l)) ? null : 'no LOCK won line') || expectResult(/^RESULT win Gravemaul /)(lines),
+}));
+
+scenario('duel-slam', 'a foe that only leaps and slams (red circle at the feet): the bot dodges every slam and wins', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--wild=thrall', '--slam'], finish: /^RESULT /, seconds: 150,
+  verify: (lines) => (lines.some((l) => /^SLAM dodged/.test(l)) ? null : 'no SLAM dodged line') || expectResult(/^RESULT win .* hits_taken=0 /)(lines),
+}));
+
+scenario('duel-pack', 'a duel against several foes at once runs to a result', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--wild=thrall', '--pack=2', '--skills=20'], finish: /^RESULT /, seconds: 180,
+}));
+
+scenario('duel-tower', 'a tower guardian duel (floor 1) runs to a result', (ctx) => solo(ctx, {
+  args: ['--autoplay=x', '--kind=guardian', '--floor=1'], finish: /^RESULT /, seconds: 180,
+  verify: expectResult(/^RESULT \w+ The Cinder Warden /),
+}));
+
+// ---- 2b. tower walls (world_bot.gd): the tower opens directly (--shot-when=towermap
+// with no --shot only routes the land to the tower) and the bot works in logic steps.
+
+const towerDone = (lines) => lineOf(lines, /^TOWERBOT DONE /) || '';
+const towerNum = (l, k) => { const m = new RegExp(`\\b${k}=(\\d+)`).exec(l); return m ? Number(m[1]) : NaN; };
+
+scenario('tower-walls', 'wall bot: walls drawn where blocked, duels stand fighters on floor, stress walks never inside or stuck', (ctx) => solo(ctx, {
+  args: ['--shot-when=towermap', '--towerbot=walls'], finish: /^TOWERBOT DONE /, seconds: 900,
+  verify: (lines) => {
+    const l = towerDone(lines);
+    const bad = ['inside', 'stuck', 'clip', 'spawn_bad', 'wall_mismatch', 'duel_inside', 'duel_stuck', 'thin_cross',
+      'real_duel_stuck', 'real_mismatch', 'frame_inside', 'frame_stuck', 'frame_unstuck'].filter((k) => towerNum(l, k) !== 0);
+    if (bad.length) return `nonzero ${bad.join(', ')}: ${l}`;
+    if (!/ real=ok\b/.test(l)) return `the real duel did not run: ${l}`;
+    if (!lines.some((x) => /^TOWERBOT frames /.test(x))) return 'the per-frame pass did not run';
+    if (lines.some((x) => /^UNSTUCK /.test(x))) return `the safety net fired during the sweep: ${lineOf(lines, /^UNSTUCK /)}`;
+    return null;
+  },
+}));
+
+scenario('tower-unstuck', 'hero put inside walls is freed within 1s (UNSTUCK line), and unstuck() steps back', (ctx) => solo(ctx, {
+  args: ['--shot-when=towermap', '--towerbot=net'], finish: /^TOWERBOT DONE /, seconds: 300,
+  verify: (lines) => {
+    const l = towerDone(lines);
+    if (towerNum(l, 'net_bad') !== 0 || !(towerNum(l, 'net_ok') >= 4) || !/ manual=ok\b/.test(l)) return `safety net failed: ${l}`;
+    const n = lines.filter((x) => /^UNSTUCK tier=\d+ from=.* why=inside/.test(x)).length;
+    return n >= 4 ? null : `expected 4 UNSTUCK lines, saw ${n}`;
+  },
+}));
+
+// ---- 3. world tour
+
+// On the road north the bot is sometimes caught by a strong foe and loses,
+// depending on frame timing; it happens with unchanged code. That says nothing
+// about the build, so only that outcome is retried. A script error, a timeout
+// or a wrong result still fails on the first attempt.
+const TOUR_ATTEMPTS = 3;
+scenario('tour', 'tour bot walks to the tower, wins tier 1 and enters tier 2', async (ctx) => {
+  const earlier = [];
+  for (let attempt = 1; ; attempt++) {
+    const res = await solo(ctx, {
+      args: ['--autoplay=tour'], finish: /^WORLD tier=2 /, fail: /^TOUR hero fell/, seconds: 240, heroIsRig: true,
+      verify: (lines) => {
+        if (!lines.some((l) => /^LAND /.test(l)) || !lines.some((l) => /^WORLD tier=1 /.test(l))) return 'did not pass through the land and tier 1';
+        const wins = lines.filter((l) => /^RESULT win /.test(l)).length;
+        return wins >= 2 ? null : `only ${wins} duel win(s) before tier 2`;
+      },
+    });
+    const fell = !res.ok && res.notes.some((n) => /^saw: TOUR hero fell/.test(n)) && !res.notes.some((n) => /script error/.test(n));
+    if (!fell || attempt === TOUR_ATTEMPTS) return { ok: res.ok, notes: [...earlier, ...res.notes] };
+    earlier.push(`attempt ${attempt}: the bot lost a fight on the road; retrying`);
+  }
+}, true);
+
+// ---- 4. gather
+
+scenario('gather', 'gather bot mines, crafts and takes the task', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather'], finish: /^GATHER /, seconds: 120, heroIsRig: true,
+  verify: (lines) => {
+    const l = lineOf(lines, /^GATHER /);
+    if (/mats=\{\s*\}/.test(l)) return `nothing gathered: ${l}`;
+    if (!/mats=\{[^}]*: [1-9]/.test(l)) return `no material count above zero: ${l}`;
+    if (!/made=\["/.test(l)) return `nothing made: ${l}`;
+    if (!/task=\w+/.test(l)) return `no task taken: ${l}`;
+    return null;
+  },
+}));
+
+// ---- 4b. world agility (docs/COMBAT_RULES.md section 6, acceptance in section 9)
+
+// `--autoplay=gather --agility`: the hero moves by the real movement code on a cleared lane,
+// fed a scripted stick; the game prints AGILITY lines measured in game time (see
+// overworld_bot.gd). Each check below quotes the spec number beside the measured one.
+function parseAgility(lines) {
+  const out = {};
+  for (const l of lines) {
+    const m = /^AGILITY (\w+) (.*)$/.exec(l);
+    if (!m) continue;
+    const kv = {};
+    for (const part of m[2].split(' ')) {
+      const e = part.indexOf('=');
+      if (e > 0) kv[part.slice(0, e)] = part.slice(e + 1);
+    }
+    (out[m[1]] = out[m[1]] || []).push(kv);
+  }
+  return out;
+}
+
+scenario('agility', 'world movement: run, sprint, turns, dash and its limits match COMBAT_RULES section 6', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = /^AGILITY (done|fail)/;
+  await c.start(ctx.base, ['--autoplay=gather', '--agility'], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^AGILITY (done|fail)/), 420);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') { notes.push(`no AGILITY done within 420s (${r})`); return { ok: false, notes }; }
+  if (c.find(/^AGILITY fail/)) return { ok: false, notes: [...notes, c.find(/^AGILITY fail/)] };
+  const a = parseAgility(c.lines);
+  const g = (name, key = null, i = 0) => {
+    const row = a[name] && a[name][i];
+    if (!row) return NaN;
+    return key === null ? row : (row[key] === undefined ? NaN : (isNaN(Number(row[key])) ? row[key] : Number(row[key])));
+  };
+  const rows = [];
+  // [label, spec, measured, ok]
+  const num = (label, spec, name, key, lo, hi, i = 0) => {
+    const v = g(name, key, i);
+    rows.push([label, spec, Number.isFinite(v) ? v.toFixed(3) : 'missing', Number.isFinite(v) && v >= lo && v <= hi]);
+  };
+  const flag = (label, spec, name, key, want) => {
+    const v = g(name, key);
+    rows.push([label, spec, String(v), String(v) === String(want)]);
+  };
+  num('sprint: 100 u at full stick, flat off-road (s)', '<= 9.0', 'sprint', 't100', 0, 9.0);
+  num('run speed reached by (s)', '0.25', 'sprint', 'run_t', 0.15, 0.35);
+  num('sprint starts after (s)', '1.0', 'sprint', 'sprint_t', 0.95, 1.15);
+  num('sprint top speed reached by (s)', '1.0 + 0.4', 'sprint', 'top_t', 1.3, 1.6);
+  num('sprint top speed (u/s)', '12.5', 'sprint', 'top', 12.4, 12.6);
+  num('stopping from sprint: time (s)', '12.5/60 = 0.21', 'stop', 'time', 0.15, 0.3);
+  num('walk at stick 0.7 (u/s)', '0.7 x 5.5 = 3.85', 'walk', 'speed', 3.75, 3.95);
+  num('camera look-ahead at sprint (u)', 'max 2.5', 'sprint', 'look_max', 2.3, 2.5001);
+  num('camera look-ahead at walk 0.7 (u)', '3.85 x 0.25 = 0.96', 'walk', 'look_max', 0.8, 1.1);
+  num('camera FOV at sprint (deg)', '66', 'sprint', 'fov_max', 65.5, 66.1);
+  num('turn 90 deg at run (s)', '90/540 = 0.167', 'turn_run', 't_yaw', 0.12, 0.21);
+  num('turn 90 deg at walk (s)', '90/720 = 0.125', 'turn_walk', 't_yaw', 0.09, 0.17);
+  num('turn 60 deg at sprint (s)', '60/300 = 0.2', 'turn_sprint60', 't_yaw', 0.15, 0.26);
+  flag('sprint kept through a 60 deg turn', 'kept', 'turn_sprint60', 'sprint_after', true);
+  flag('sprint lost on a 120 deg turn', 'lost', 'turn_sprint120', 'sprint_after', false);
+  num('  ... how fast it is lost (s)', '< 0.25', 'turn_sprint120', 't_lost', 0, 0.1);
+  flag('sprint lost when stick drops to 0.7', 'lost', 'sprint_slow', 'sprint_after', false);
+  flag('sprint lost when blocked', 'lost', 'sprint_block', 'sprint_after', false);
+  num('  ... speed after hitting the wall (u/s)', '~0', 'sprint_block', 'speed_after', 0, 0.5);
+  num('dash distance (u)', '4.5 +/- 0.3', 'dash', 'dist', 4.2, 4.8);
+  num('dash duration (s)', '<= 0.25', 'dash', 'dur', 0.18, 0.25);
+  const pb = g('dash', 'pips_before'), pa = g('dash', 'pips_after'), du = g('dash', 'dur');
+  const cost = pb - (pa - 0.6 * du);
+  rows.push(['dash cost (pips; refill over the dash removed)', '1', Number.isFinite(cost) ? cost.toFixed(3) : 'missing', Math.abs(cost - 1) < 0.05]);
+  flag('dash tries at 0 .1 .3 .4 .8 1.2 1.6 1.85 s (T accepted)', 'TFFTTFFT (lockout 0.35, 3 pips)', 'dash', 'tries', 'TFFTTFFT');
+  num('i-frames: last sampled on at (s)', '< 0.18', 'dash', 'iframe_last', 0.14, 0.1801);
+  num('i-frames: first sampled off at (s)', '>= 0.18', 'dash', 'iframe_off', 0.18, 0.22);
+  num('camera FOV peak in a dash (deg)', '70', 'dash', 'fov_max', 69.5, 70.1);
+  for (let i = 0; i < 4; i++) num(`dash ${i + 1} distance (u)`, '4.5 +/- 0.3', 'dash_each', 'dist', 4.2, 4.8, i);
+  flag('dash into a wall 2 u ahead stops', 'stops', 'dash_wall', 'stopped', true);
+  num('  ... distance covered (u)', '< 2.0', 'dash_wall', 'dist', 0.1, 2.0);
+  flag('  ... hero not left inside it', 'false', 'dash_wall', 'hero_blocked', false);
+  flag('dash toward water 2 u ahead stops', 'stops', 'dash_water', 'stopped', true);
+  num('  ... distance covered (u; the shore is found in 0.5 u steps, so up to 2.5)', '<= 2.5', 'dash_water', 'dist', 0.1, 2.5);
+  flag('  ... hero not left in water', 'false', 'dash_water', 'in_water', false);
+  num('road run (u/s)', '11.4', 'road', 'run', 11.3, 11.5);
+  num('road sprint (u/s)', '15.0', 'road', 'sprint', 14.8, 15.3);
+  const kinds = Object.keys(relay.counts);
+  rows.push(['relay message kinds seen', 'none new (none)', kinds.length ? kinds.join(',') : 'none', kinds.length === 0]);
+  let ok = true;
+  for (const [label, spec, got, good] of rows) {
+    if (!good) ok = false;
+    notes.push(`${good ? 'ok ' : 'BAD'} ${label}: ${got}  (spec ${spec})`);
+  }
+  return { ok: ok && c.errors.length === 0, notes };
+}, true);
+
+// ---- 4b2. the running jump: `--autoplay=gather --jump-test` (game/scripts/jump_bot.gd). The land
+// keeps its obstacles; the movement code is stepped by hand, so the numbers are game time.
+scenario('build', 'home building: a one-cell house goes up by the rules (costs, refusals), blocks, lets the hero in by its door, survives a save and comes down for its materials', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = /^BUILD (done|fail)/;
+  await c.start(ctx.base, ['--autoplay=gather', '--build-test'], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^BUILD (done|fail)/), 300);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') { notes.push(`no BUILD done within 300s (${r})`); return { ok: false, notes }; }
+  if (c.find(/^BUILD fail/)) return { ok: false, notes: [...notes, c.find(/^BUILD fail/)] };
+  let ok = !notes.length;
+  for (const l of c.lines) {
+    if (!/^BUILD \w+ ok=/.test(l)) continue;
+    notes.push(l);
+    if (/ ok=false/.test(l)) ok = false;
+  }
+  return { ok, notes };
+});
+
+scenario('cleanse', 'BOOOKINESS: kills, hunts and quests raise a region from WELL BOOKY to FUCKING CHILLINGGGGG (banner, healed ground, Kingsrubble capped); calm foes do not start fights, a FIGHT the player picks still does', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = /^CLEANSE (done|fail)/;
+  await c.start(ctx.base, ['--autoplay=gather', '--cleanse-test'], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^CLEANSE (done|fail)/), 300);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') { notes.push(`no CLEANSE done within 300s (${r})`); return { ok: false, notes }; }
+  let ok = !notes.length;
+  for (const l of c.lines) {
+    if (!/^CLEANSE \w+ ok=/.test(l)) continue;
+    notes.push(l);
+    if (/ ok=false/.test(l)) ok = false;
+  }
+  return { ok, notes };
+});
+
+scenario('jump', 'world jump: height grows with the run-up, a sprint clears the tallest tree (8.6 u), water, foes and the rules hold', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = /^JUMP (done|fail)/;
+  await c.start(ctx.base, ['--autoplay=gather', '--jump-test'], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^JUMP (done|fail)/), 420);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') { notes.push(`no JUMP done within 420s (${r})`); return { ok: false, notes }; }
+  if (c.find(/^JUMP fail/)) return { ok: false, notes: [...notes, c.find(/^JUMP fail/)] };
+  const a = {};
+  for (const l of c.lines) {
+    const m = /^JUMP (\w+) (.*)$/.exec(l);
+    if (!m) continue;
+    const kv = {};
+    for (const part of m[2].split(' ')) { const e = part.indexOf('='); if (e > 0) kv[part.slice(0, e)] = part.slice(e + 1); }
+    (a[m[1]] = a[m[1]] || []).push(kv);
+  }
+  const rows = [];
+  const row = (label, spec, got, good) => rows.push([label, spec, String(got), !!good]);
+  const n = Number;
+  for (const kind of ['stand', 'run', 'sprint']) {
+    const [lo, hi] = { stand: [1.0, 1.35], run: [2.7, 3.2], sprint: [10.5, 11.3] }[kind];
+    for (const j of a[kind] || []) {
+      row(`${kind} jump at ${j.fps} fps: peak (u above the ground)`, `${lo} to ${hi}`, j.peak, j.ok === 'true' && n(j.peak) >= lo && n(j.peak) <= hi);
+      row(`  ... landed on free ground at ground height`, 'true', `landed=${j.landed} blocked=${j.blocked} y_ok=${j.y_ok}`, j.landed === 'true' && j.blocked === 'false' && j.y_ok === 'true');
+    }
+    row(`${kind} rows present`, '2', (a[kind] || []).length, (a[kind] || []).length === 2);
+  }
+  const t = (a.tree || [])[0] || {};
+  if (t.missing) row('jump over a tree', 'a tree with a clear run-up exists', 'missing', false);
+  else {
+    row('sprint jump over a tree: feet above the ground over the trunk (u)', '>= 8.6 (tallest tree)', t.over, n(t.over) >= 8.6);
+    row('  ... passed the tree and landed free', 'past > 4, landed, not blocked', `past=${t.past} landed=${t.landed} blocked=${t.blocked}`, n(t.past) > 4 && t.landed === 'true' && t.blocked === 'false' && t.blocked_in_air === 'false');
+    const g = (a.tree_ground || [])[0] || {};
+    row('the same run without a jump still stops at the trunk', 'stopped', g.stopped_short, g.stopped_short === 'true');
+  }
+  const w = (a.water || [])[0] || {};
+  if (w.missing) row('sprint jump at the lake', 'a shore with a clear run-up exists', 'missing', false);
+  else row('sprint jump at the lake: never over water, lands on the shore', 'in_water=false, landed, not blocked', `in_water=${w.in_water} landed=${w.landed} blocked=${w.blocked}`, w.in_water === 'false' && w.landed === 'true' && w.blocked === 'false');
+  const f = (a.foe || [])[0] || {};
+  row('sprint jump over a foe: no duel', 'duel=false, high over it', `duel=${f.duel} over=${f.over}`, f.duel === 'false' && n(f.over) >= 2);
+  const an = (a.anim || [])[0] || {};
+  row('the hero figure takes the air pose on a jump', 'jump', an.action_in_air, an.action_in_air === 'jump');
+  const ru = (a.rules || [])[0] || {};
+  row('no jump in a dash or in the air, no dash or prompt in the air', 'dash=true, others false/empty', `dash=${ru.dash} jump_in_dash=${ru.jump_in_dash} jump_in_air=${ru.jump_in_air} dash_in_air=${ru.dash_in_air} prompt="${ru.prompt_in_air}"`,
+    ru.dash === 'true' && ru.jump_in_dash === 'false' && ru.jump_in_air === 'false' && ru.dash_in_air === 'false' && ru.prompt_in_air === '');
+  let ok = true;
+  for (const [label, spec, got, good] of rows) {
+    if (!good) ok = false;
+    notes.push(`${good ? 'ok ' : 'BAD'} ${label}: ${got}  (spec ${spec})`);
+  }
+  return { ok: ok && c.errors.length === 0, notes };
+}, true);
+
+// ---- 4b3. Jamsheed, the roaming boss: `--autoplay=gather --jamsheed=now --jam-bot=MODE` (game/scripts/jamsheed.gd,
+// jamsheed_bot.gd), in Greywood. Two runs: `dodge-win` runs out of the red circle and wins the duel, `stand-lose` takes the
+// slam and loses. Each must: spawn him in a pine, draw the warning at least leap.warn (1.2 s of game time) before the
+// impact, start the duel (boss music in the first run, played with --music), and give the land back afterwards (the hero
+// walks, the HUD is up, he is gone). JAM_SHOTS=DIR also takes pictures of the first run at 817x645 in the cel look: perched,
+// the warning, the impact and the duel (the game all but stops time at each beat, `--jam-hold`).
+function parseJam(lines) {
+  const out = {};
+  for (const l of lines) {
+    const m = /^JAM (\w+) ?(.*)$/.exec(l);
+    if (!m) continue;
+    const kv = {};
+    for (const part of m[2].split(' ')) { const e = part.indexOf('='); if (e > 0) kv[part.slice(0, e)] = part.slice(e + 1); }
+    (out[m[1]] = out[m[1]] || []).push(kv);
+  }
+  return out;
+}
+
+scenario('jamsheed', 'Jamsheed: spawns in a pine, red warning circle at least 1.2 s before he lands, the duel starts (his music), the land comes back after a win and after a loss', async (ctx) => {
+  const notes = [];
+  const rows = [];
+  const row = (label, spec, got, good) => rows.push([label, spec, String(got), !!good]);
+  const shots = process.env.JAM_SHOTS || '';
+  for (const mode of ['dodge-win', 'stand-lose']) {
+    const relay = await ctx.newRelay();
+    const pics = shots && mode === 'dodge-win';
+    const c = await ctx.client(mode, pics ? { width: 817, height: 645, dpr: 1, audio: true } : { width: VW, height: VH, dpr: opts.dpr, audio: true });
+    if (pics) c.look = 'cel';
+    c.stopRe = /^JAM done/;
+    const args = ['--autoplay=gather', '--at=-112,40', '--jamsheed=now', `--jam-bot=${mode}`, '--music'];
+    if (pics) args.push('--jam-hold=6');
+    await c.start(ctx.base, args, [relay.url]);
+    let music = '';
+    let taken = 0;
+    const end = Date.now() + 300 * 1000;
+    while (Date.now() < end && !c.find(/^JAM done/) && !c.errors.length) {
+      await sleep(250);
+      if (pics) {
+        const want = c.lines.filter((l) => /^JAM shot /.test(l));
+        while (taken < want.length) {
+          const beat = want[taken].slice(9).trim();
+          taken++;
+          await sleep(beat === 'duel' ? 300 : 1200);
+          fs.mkdirSync(shots, { recursive: true });
+          await c.page.screenshot({ path: path.join(shots, `jamsheed-${taken}-${beat}.png`) }).catch(() => {});
+        }
+      }
+      // His music from the leap on: the boss_intro stinger, then the "jamsheed" track, through the duel.
+      if (music !== 'jamsheed' && c.find(/^JAM warn/) && !c.find(/^RESULT/)) {
+        const st = await c.page.evaluate(() => { try { return JSON.parse(window.__mus.state()); } catch (e) { return null; } }).catch(() => null);
+        if (st && st.music === 'jamsheed') music = 'jamsheed';
+        else if (st && !music && st.v.some((v) => v[0] === 'sting' && /boss_intro$/.test(v[1]) && v[2])) music = 'boss_intro';
+      }
+    }
+    notes.push(...errorNotes([c]));
+    const a = parseJam(c.lines);
+    const one = (k) => (a[k] || [])[0] || {};
+    const n = Number;
+    row(`${mode}: he appears in a pine`, 'in_tree=true', one('spawn').in_tree, one('spawn').in_tree === 'true');
+    const w = one('warn');
+    const im = one('impact');
+    row(`${mode}: warning circle, then impact (game s)`, `>= ${w.warn || 1.2} between`, `${(n(im.t) - n(w.t)).toFixed(2)}`, a.warn && a.impact && c.lines.findIndex((l) => /^JAM warn/.test(l)) < c.lines.findIndex((l) => /^JAM impact/.test(l)) && n(im.t) - n(w.t) >= n(w.warn) - 0.05);
+    row(`${mode}: the slam`, mode === 'dodge-win' ? 'hit=false (ran clear)' : 'hit=true', `hit=${im.hit} dist=${im.dist}`, im.hit === (mode === 'dodge-win' ? 'false' : 'true'));
+    const du = one('duel');
+    row(`${mode}: the duel starts`, mode === 'dodge-win' ? 'full health' : 'down a quarter', `hp=${du.hp} of ${du.max}`, a.duel && (mode === 'dodge-win' ? n(du.hp) === n(du.max) : n(du.hp) < n(du.max)));
+    const res = lineOf(c.lines, /^RESULT \w+ Jamsheed/) || '';
+    row(`${mode}: the duel ends`, mode === 'dodge-win' ? 'win' : 'loss', res.slice(0, 40), res.startsWith(mode === 'dodge-win' ? 'RESULT win' : 'RESULT lose'));
+    if (mode === 'dodge-win') row('his music from the leap', 'boss_intro stinger, then jamsheed', music, music === 'jamsheed' || music === 'boss_intro');
+    const af = one('after');
+    row(`${mode}: after the duel`, 'hud up, no duel', `won=${af.won} state=${af.state} hud=${af.hud} duel=${af.duel}`, af.hud === 'true' && af.duel === 'false');
+    const dn = one('done');
+    row(`${mode}: the land plays on`, 'hero walks, hud up, Jamsheed gone', `moved=${dn.moved} hud=${dn.hud} jam=${dn.jam}`, n(dn.moved) > 1 && dn.hud === 'true' && dn.jam === 'none');
+    if (pics) row('pictures', '4 beats', taken, taken >= 4);
+    await c.close();
+  }
+  let ok = notes.length === 0;
+  for (const [label, spec, got, good] of rows) {
+    if (!good) ok = false;
+    notes.push(`${good ? 'ok ' : 'BAD'} ${label}: ${got}  (spec ${spec})`);
+  }
+  return { ok, notes };
+}, true);
+
+// ---- 4c. world agility on the real paths: `--autoplay=gather --agility-real`. Nothing is cleared;
+// the hero is put in a tree, a rock, a house and the tower base, slid along a house wall, dashed at
+// obstacles, run through a duel next to an obstacle, and the manual Unstuck is tried. Slices of
+// 1/60, 1/30 and 1/20 s of game time (see overworld_bot.gd, "Real-path movement test").
+function parseAgReal(lines) {
+  const out = {};
+  for (const l of lines) {
+    const m = /^AGREAL (\w+) (.*)$/.exec(l);
+    if (!m) continue;
+    const kv = {};
+    for (const part of m[2].split(' ')) {
+      const e = part.indexOf('=');
+      if (e > 0) kv[part.slice(0, e)] = part.slice(e + 1);
+    }
+    (out[m[1]] = out[m[1]] || []).push(kv);
+  }
+  return out;
+}
+
+scenario('agility-real', 'world movement on the real paths: stuck in obstacles, slide, dash at obstacles, duel stand points, i-frames, manual Unstuck', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('bot');
+  c.stopRe = /^AGREAL (done|fail)/;
+  await c.start(ctx.base, ['--autoplay=gather', '--agility-real'], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^AGREAL (done|fail)/), 900);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') { notes.push(`no AGREAL done within 900s (${r})`); return { ok: false, notes }; }
+  if (c.find(/^AGREAL fail/)) return { ok: false, notes: [...notes, c.find(/^AGREAL fail/)] };
+  const a = parseAgReal(c.lines);
+  const rows = [];
+  const row = (label, spec, got, good) => rows.push([label, spec, String(got), !!good]);
+  const n = (v) => Number(v);
+  for (const t of a.trap || []) {
+    const tag = `${t.kind} at ${t.fps} fps`;
+    if (t.missing) { row(`stuck in ${tag}`, 'case exists', 'missing', false); continue; }
+    row(`stuck in ${tag}: starts blocked, free within 1 s, one UNSTUCK`, 'free, t <= 1.0, 1',
+      `blocked=${t.start_blocked} free=${t.free} t=${t.t} unstuck=${t.unstuck}`,
+      t.start_blocked === 'true' && t.free === 'true' && n(t.t) <= 1.0 && n(t.unstuck) === 1);
+  }
+  const unstuckLines = c.lines.filter((l) => /^UNSTUCK land from=/.test(l)).length;
+  const expectLines = (a.trap || []).length + (a.duel || []).reduce((s2, d) => s2 + n(d.unstuck || 0), 0) + (a.manual || []).reduce((s2, d) => s2 + n(d.count || 0), 0) + 1;
+  row('console UNSTUCK land lines (traps + duel + manual)', `${expectLines - 1} to ${expectLines + 1}`, unstuckLines, unstuckLines >= expectLines - 1 && unstuckLines <= expectLines + 1);
+  for (const s2 of a.slide || []) {
+    const min = n(s2.deg) === 45 ? 0.6 : 0.4;
+    row(`slide along a house wall at ${s2.deg} deg, ${s2.fps} fps: share of open-ground speed`, `>= ${min}`, `${s2.ratio} (wall ${s2.wall}, open ${s2.open})`, n(s2.open) > 2 && n(s2.ratio) >= min);
+  }
+  row('slide rows present', '6', (a.slide || []).length, (a.slide || []).length === 6);
+  for (const d of a.dash_obstacle || []) {
+    const L = n(d.dist);
+    const tag = `dash at an obstacle ${d.dist} u ahead, ${d.fps} fps`;
+    if (d.missing) { row(tag, 'case exists', 'missing', false); continue; }
+    const moved = n(d.moved);
+    const spent = n(d.pips_before) - n(d.pips_after);
+    const refund = L < 0.5;
+    row(`${tag}: distance moved`, refund ? '< 0.5' : `${(L - 0.15).toFixed(2)} to ${L.toFixed(2)}`,
+      d.moved, refund ? (moved >= 0 && moved < 0.5) : (moved >= L - 0.15 && moved <= L + 0.02));
+    row(`${tag}: pip`, refund ? 'refunded' : 'spent (about 1 less regen)',
+      `before ${d.pips_before} after ${d.pips_after}`, refund ? spent < 0.3 : (spent > 0.6 && spent < 1.1));
+    row(`${tag}: not left inside it`, 'false', d.inside, d.inside === 'false');
+  }
+  const xp = (a.xp || [])[0] || {};
+  const x = (k) => n(xp[k]);
+  row('agility XP per second: walk / run / sprint on road / dash-spam (run is the cap, 1.7)', 'sprint, dash <= run <= 1.7',
+    `${xp.walk} / ${xp.run} / ${xp.sprint_road} / ${xp.dash_spam}`,
+    x('run') > 0 && x('run') <= 1.71 && x('walk') <= x('run') && x('sprint_road') <= x('run') + 0.01 && x('dash_spam') <= x('run') + 0.01 && x('dash_spam') < 0.05);
+  for (const d of a.duel || []) {
+    if (d.missing) { row(`duel next to a ${d.kind}`, 'case exists', 'missing', false); continue; }
+    row(`duel next to a ${d.kind}: hero free afterwards`, 'false', d.hero_blocked, d.hero_blocked === 'false');
+    row(`duel next to a ${d.kind}: saved position free`, 'false', d.saved_blocked, d.saved_blocked === 'false');
+  }
+  const won = (a.duel || []).filter((d) => d.at_start === 'false' && n(d.unstuck) === 1).length;
+  row('duels that ended on a blocked stand point and were moved out', '>= 1', won, won >= 1);
+  for (const d of a.iframes || []) {
+    const at = n(d.duel_at);
+    const dt = 1 / n(d.fps);
+    row(`dash through a foe at ${d.fps} fps: no duel before 0.18 s, one right after`, `0.18 to ${(0.18 + dt + 0.005).toFixed(3)}`, d.duel_at, d.dash_ok === 'true' && at >= 0.18 - 1e-6 && at <= 0.18 + dt + 0.005);
+  }
+  const m = (a.manual || [])[0] || {};
+  if (m.missing) row('manual Unstuck exists', 'yes', 'missing', false);
+  else {
+    row('manual Unstuck refused with a challenge pending', 'true', m.refuse_pvp, m.refuse_pvp === 'true');
+    row('manual Unstuck refused right after a fight', 'true', m.refuse_fight, m.refuse_fight === 'true');
+    row('manual Unstuck refused with a foe close', 'true', m.refuse_foe, m.refuse_foe === 'true');
+    row('manual Unstuck moves the hero (u), to a free spot', '>= 2', `${m.moved} free=${m.free}`, m.first_ok === 'true' && n(m.moved) >= 2 && m.free === 'true');
+    row('manual Unstuck on cooldown at 0.5 s and 9.5 s', 'refused', `${m.second_ok} / ${m.at_9_5}`, m.second_ok === 'false' && m.at_9_5 === 'false');
+    row('manual Unstuck allowed again at 10.1 s and moves (u)', '>= 2', `${m.at_10_1} ${m.moved_again} free=${m.free_again}`, m.at_10_1 === 'true' && n(m.moved_again) >= 2 && m.free_again === 'true');
+  }
+  const kinds = Object.keys(relay.counts);
+  row('relay message kinds seen', 'none', kinds.length ? kinds.join(',') : 'none', kinds.length === 0);
+  let ok = true;
+  for (const [label, spec, got, good] of rows) {
+    if (!good) ok = false;
+    notes.push(`${good ? 'ok ' : 'BAD'} ${label}: ${got}  (want ${spec})`);
+  }
+  return { ok: ok && c.errors.length === 0, notes };
+}, true);
+
+// ---- 4d. memory soak (soak_bot.gd): `--soak` plays the real journey in cycles (roam five biomes with
+// sprint and dash, wild duels won and lost, gathering, every HUD screen, fast travel, the tower: tier 1,
+// a pack duel on tier 2, a death on tier 3) for at least 5 cycles and 12 minutes of game time, and prints
+// one SOAK cycle line of memory readings per cycle at the same spot (idle at the hearth). Cycle 1 is the
+// warm-up; growth is measured from cycle 2 to the last. Thresholds are in docs/PERF_BUDGET.md.
+const SOAK_LIMITS = {
+  // per cycle, after the warm-up
+  heap: 2 * 1048576, mused: 2 * 1048576, mfp: 2 * 1048576, nc: 25, orphan: 0, tex: 256 * 1024, oc: 150, res: 2,
+  // JS heap after gc, and the Chromium renderer process (Pss; includes the JS heap and compiled wasm)
+  // (with sound running, a playback copy of a sound may be alive at a reading: single readings jump by ~5-18 MB)
+  js: 10 * 1048576, pss_renderer: 20 * 1048576,
+  // absolute ceilings over the whole run (wasm heap; Godot video memory at the check's 320x180 viewport)
+  peakHeap: 128 * 1048576, peakVid: 30 * 1048576,
+  // the title on an iPhone-shaped page (844x390 CSS pixels at devicePixelRatio 3): Godot video memory
+  phoneVid: 48 * 1048576,
+};
+function parseSoak(lines) {
+  const rows = [];
+  for (const l of lines) {
+    const m = /^SOAK (cycle|phase)=(\S+)(?: cycle=(\d+))? (.*)$/.exec(l);
+    if (!m) continue;
+    const kv = { kind: m[1], name: m[2] };
+    for (const part of m[4].split(' ')) {
+      const e = part.indexOf('=');
+      if (e > 0) kv[part.slice(0, e)] = isNaN(Number(part.slice(e + 1))) ? part.slice(e + 1) : Number(part.slice(e + 1));
+    }
+    kv.cycle = m[1] === 'cycle' ? Number(m[2]) : Number(m[3]);
+    rows.push(kv);
+  }
+  return rows;
+}
+function soakVerdict(lines) {
+  const rows = parseSoak(lines);
+  const cyc = rows.filter((r) => r.kind === 'cycle');
+  const notes = [];
+  const mb = (b) => (b / 1048576).toFixed(1);
+  const mbm = (b) => (typeof b === 'number' ? mb(b) : '-');
+  notes.push('cycle  game_s  heap_MB  mfp_MB  mused_MB  mfree_MB  js_MB  rend_MB  gpu_MB  objects  nodes  orphans  resources  tex_MB  buf_MB  vid_MB  draws  prims  meshkit  results');
+  for (const r of cyc) notes.push(`${String(r.cycle).padStart(5)}  ${String(r.gt).padStart(6)}  ${mb(r.heap).padStart(7)}  ${mbm(r.mfp).padStart(6)}  ${mbm(r.mused).padStart(8)}  ${mbm(r.mfree).padStart(8)}  ${mb(r.js).padStart(5)}  ${mb(r.pss_renderer || 0).padStart(7)}  ${mb(r.pss_gpu || 0).padStart(6)}  ${String(r.oc).padStart(7)}  ${String(r.nc).padStart(5)}  ${String(r.orphan).padStart(7)}  ${String(r.res).padStart(9)}  ${mb(r.tex).padStart(6)}  ${mb(r.buf).padStart(6)}  ${mb(r.vid).padStart(6)}  ${String(r.dc).padStart(5)}  ${String(r.prim).padStart(6)}  ${String(r.meshkit).padStart(7)}  ${r.results || ''}`);
+  for (const ph of ['title', 'land', 'screens', 'tower', 'duel']) {
+    const p = rows.filter((r) => r.kind === 'phase' && r.name === ph);
+    if (p.length) notes.push(`phase ${ph.padEnd(7)} heap ${p.map((r) => mb(r.heap)).join(' ')} | mused ${p.map((r) => mbm(r.mused)).join(' ')} | mfp ${p.map((r) => mbm(r.mfp)).join(' ')} | nodes ${p.map((r) => r.nc).join(' ')} | tex ${p.map((r) => mb(r.tex)).join(' ')} | vid ${p.map((r) => mb(r.vid)).join(' ')} | draws ${p.map((r) => r.dc).join(' ')}`);
+  }
+  const grows = lines.filter((l) => /^SOAKGROW /.test(l));
+  notes.push(`heap grew ${grows.length} time(s): ${grows.map((l) => l.slice(9)).join('; ')}`);
+  const bad = [];
+  if (cyc.length < 5) bad.push(`only ${cyc.length} cycle lines (want 5)`);
+  const last = cyc[cyc.length - 1];
+  if (last && last.gt < 720) bad.push(`only ${last.gt} s of game time (want 720)`);
+  if (cyc.length >= 3) {
+    const a = cyc[1];
+    const n = cyc.length - 2;
+    // The wasm heap gate: bytes in live allocations (mused, read from dlmalloc) when the page can read them. The memory
+    // size (heap) only moves in 16 MB steps, so over 5 cycles one step reads as 4-5.3 MB a cycle whatever the real rate
+    // (a step lands wherever the in-use figure crosses a boundary); it is then reported, not gated. Without the finer
+    // reading (another engine build) the memory size is gated as before. mfp (malloc's top) also counts free space
+    // inside the heap (fragmentation), so it is reported only. See docs/PERF_BUDGET.md.
+    const fine = 'mused' in a && 'mused' in last;
+    for (const k of ['heap', 'mused', 'mfp', 'js', 'pss_renderer', 'nc', 'orphan', 'tex', 'oc', 'res']) {
+      if (!(k in a) || !(k in last)) continue;
+      const per = (last[k] - a[k]) / n;
+      const gated = k === 'mfp' ? false : k === 'heap' ? !fine : true;
+      const ok = per <= SOAK_LIMITS[k];
+      const bytes = ['heap', 'mused', 'mfp', 'tex', 'js', 'pss_renderer'].includes(k);
+      const tag = !gated ? 'info' : ok ? 'ok ' : 'BAD';
+      const why = k === 'heap' && !gated ? ', 16 MB steps: not gated, mused is' : k === 'mfp' ? ', includes free space: not gated' : '';
+      notes.push(`${tag} growth per cycle ${k}: ${bytes ? mb(per) + ' MB' : per.toFixed(1)} (limit ${bytes ? mb(SOAK_LIMITS[k]) + ' MB' : SOAK_LIMITS[k]}${why})`);
+      if (gated && !ok) bad.push(`${k} grows ${per.toFixed(0)} per cycle`);
+    }
+  }
+  const peakHeap = Math.max(...rows.map((r) => r.peak || 0));
+  const peakVid = Math.max(...rows.map((r) => r.vid || 0));
+  notes.push(`${peakHeap <= SOAK_LIMITS.peakHeap ? 'ok ' : 'BAD'} peak wasm heap ${mb(peakHeap)} MB (ceiling ${mb(SOAK_LIMITS.peakHeap)})`);
+  notes.push(`${peakVid <= SOAK_LIMITS.peakVid ? 'ok ' : 'BAD'} peak video memory ${mb(peakVid)} MB (ceiling ${mb(SOAK_LIMITS.peakVid)})`);
+  if (peakHeap > SOAK_LIMITS.peakHeap) bad.push('heap over ceiling');
+  if (peakVid > SOAK_LIMITS.peakVid) bad.push('video memory over ceiling');
+  return { bad, notes };
+}
+
+scenario('perf-soak', 'memory soak: 5+ cycles of the real journey; growth per cycle and peaks under the limits in docs/PERF_BUDGET.md', async (ctx) => {
+  const relay = await ctx.newRelay();
+  // First the title on a phone-shaped page at devicePixelRatio 3: the canvas and full-size buffers.
+  const ph = await ctx.client('phone', { width: 844, height: 390, dpr: 3, audio: true });
+  ph.stopRe = /^SOAK done/;
+  await ph.start(ctx.base, ['--soak=title'], [relay.url]);
+  await waitUntil([ph], () => ph.find(/^SOAK done/), 300);
+  const phRow = parseSoak(ph.lines).find((r) => r.name === 'title');
+  const phoneNotes = errorNotes([ph]);
+  let phoneOk = !!phRow && ph.errors.length === 0;
+  if (phRow) {
+    phoneOk = phoneOk && phRow.vid <= SOAK_LIMITS.phoneVid;
+    phoneNotes.push(`${phRow.vid <= SOAK_LIMITS.phoneVid ? 'ok ' : 'BAD'} phone title (844x390 at dpr 3): video ${(phRow.vid / 1048576).toFixed(1)} MB (ceiling ${(SOAK_LIMITS.phoneVid / 1048576).toFixed(0)}), textures ${(phRow.tex / 1048576).toFixed(1)} MB, buffers ${(phRow.buf / 1048576).toFixed(1)} MB, heap ${(phRow.heap / 1048576).toFixed(1)} MB, renderer ${((phRow.pss_renderer || 0) / 1048576).toFixed(0)} MB, gpu process ${((phRow.pss_gpu || 0) / 1048576).toFixed(0)} MB`);
+  } else phoneNotes.push('FAIL: no title reading from the phone-shaped page');
+  await ph.close();
+  const c = await ctx.client('bot', { width: VW, height: VH, dpr: opts.dpr, audio: true });
+  c.stopRe = /^SOAK (done|fail)/;
+  // SOAK_CYCLES=N plays N cycles (at least 5) for a longer soak; the time limit grows with it.
+  const cycles = Math.max(5, Number(process.env.SOAK_CYCLES) || 5);
+  const limitS = 3600 * Math.ceil(cycles / 5);
+  await c.start(ctx.base, ['--soak', `--soak-cycles=${cycles}`], [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^SOAK (done|fail)/), limitS);
+  const notes = errorNotes([c]);
+  if (r !== 'ok') notes.push(`no SOAK done within ${limitS}s (${r})`);
+  if (c.find(/^SOAK fail/)) notes.push(c.find(/^SOAK fail/));
+  const v = soakVerdict(c.lines);
+  if (process.env.SOAK_LOG) fs.writeFileSync(process.env.SOAK_LOG, c.lines.join('\n'));
+  return { ok: phoneOk && r === 'ok' && !c.find(/^SOAK fail/) && v.bad.length === 0 && c.errors.length === 0, notes: [...phoneNotes, ...notes, ...v.notes, ...v.bad.map((b) => `FAIL: ${b}`)] };
+}, true);
+
+// ---- 4c. quality levels (game/scripts/quality.gd)
+
+// Plays the land, a tower duel and a standalone duel (and, in safe, the tower itself) at each level with --perflog, which
+// prints the levers read back from the engine (q, scale3d, shadowed lights, sky radiance) next to draw calls and
+// memory. Safe must run clean with the levers in force; full is the reference for the side-by-side table.
+const QUALITY_RUNS = [
+  ['land', ['--autoplay=gather'], /^GATHER /, 150],
+  ['tower duel', ['--autoplay=x', '--kind=guardian', '--floor=1'], /^RESULT /, 200],
+  ['duel', ['--autoplay=x', '--wild=thrall'], /^RESULT /, 150],
+  ['tower', ['--autoplay=tour'], /^WORLD tier=2 /, 300],
+];
+function perfRows(lines) {
+  const rows = [];
+  for (const l of lines) {
+    if (!l.startsWith('PERFLOG ')) continue;
+    const kv = {};
+    for (const part of l.slice(8).split(' ')) {
+      const e = part.indexOf('=');
+      if (e > 0) kv[part.slice(0, e)] = isNaN(Number(part.slice(e + 1))) ? part.slice(e + 1) : Number(part.slice(e + 1));
+    }
+    if ('q' in kv) rows.push(kv);
+  }
+  return rows;
+}
+scenario('quality', 'safe mode: land, tower duel, duel and tower play clean with the levers in force; full and safe side by side', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  const table = {};
+  for (const level of ['safe', 'full']) {
+    for (const [what, args, finish, secs] of QUALITY_RUNS) {
+      if (level === 'full' && what === 'tower') continue;
+      const relay = await ctx.newRelay();
+      const c = await ctx.client(`${level} ${what}`);
+      c.quality = level;
+      c.stopRe = finish;
+      await c.start(ctx.base, [...args, '--perflog'], [relay.url]);
+      const r = await waitUntil([c], () => c.find(finish), secs);
+      notes.push(...errorNotes([c]));
+      if (r !== 'ok') { ok = false; notes.push(`FAIL: ${level} ${what}: no ${finish} within ${secs}s (${r})`); }
+      const rows = perfRows(c.lines).filter((x) => x.draw > 0);
+      const rest = rows.slice(Math.min(2, rows.length - 1));
+      if (!rest.length) { ok = false; notes.push(`FAIL: ${level} ${what}: no PERFLOG lines`); await c.close(); continue; }
+      const wrong = rest.filter((x) => x.q !== level || x.textures !== (level === 'full' ? 1 : 0) || x.models !== (level === 'full' ? 1 : 0) || (level === 'safe' && x.texheld !== 0));
+      // Full on land holds the ground grain (2 maps) and the tree grain (lane G4a) at least; Safe holds nothing (checked above).
+      // The ink-and-cel look (the default since Build 26) draws ground and trees flat, with no grain: only other looks hold them.
+      const celLook = ['', 'cel'].includes(process.env.AG_LOOK || '');
+      const heldLow = level === 'full' && what === 'land' && !celLook ? rest.filter((x) => x.texheld < 3) : [];
+      const scene = rest.filter((x) => x.dirlights > 0);
+      const want = 1.0; // safe keeps the full render scale and sky radiance (see docs/PERF_BUDGET.md); its levers are the cap and shadows
+      const badScale = rest.filter((x) => Math.abs(x.scale3d - want) > 0.011);
+      const badShadow = scene.filter((x) => (level === 'safe' ? x.shadowed !== 0 : x.shadowed < 1));
+      const badRad = scene.filter((x) => String(x.radiance).split(',').some((v) => Number(v) !== 3));
+      const problems = [];
+      if (wrong.length) problems.push(`level or gates wrong in ${wrong.length} lines (${wrong[0].q})`);
+      if (heldLow.length) problems.push(`full land holds ${heldLow[0].texheld} textures, wanted at least 3 (ground and trees)`);
+      if (badScale.length) problems.push(`3D scale ${badScale[0].scale3d}, wanted ${want}`);
+      if (!scene.length) problems.push('no directional light seen');
+      if (badShadow.length) problems.push(`shadowed lights ${badShadow[0].shadowed} at ${level}`);
+      if (badRad.length) problems.push(`sky radiance ${badRad[0].radiance} at ${level}`);
+      if (problems.length) { ok = false; notes.push(`FAIL: ${level} ${what}: ${problems.join('; ')}`); }
+      const mean = (k) => rest.reduce((a, x) => a + x[k], 0) / rest.length;
+      const mx = (k) => Math.max(...rest.map((x) => x[k]));
+      table[`${what}|${level}`] = { draw: mean('draw'), prim: mean('prim'), tex: mx('tex'), vid: mx('vid'), heap: mx('heap'), n: rest.length, scale: rest[0].scale3d, shadowed: mx('shadowed'), radiance: rest[0].radiance };
+      await c.close();
+    }
+  }
+  const mb = (b) => (b / 1048576).toFixed(1);
+  notes.push('phase        level  draws   prims   tex_MB  vid_MB  heap_MB  scale3d  shadowed  radiance  samples');
+  for (const [key, t] of Object.entries(table).sort()) {
+    const [what, level] = key.split('|');
+    notes.push(`${what.padEnd(12)} ${level.padEnd(5)}  ${t.draw.toFixed(0).padStart(5)}  ${t.prim.toFixed(0).padStart(6)}  ${mb(t.tex).padStart(6)}  ${mb(t.vid).padStart(6)}  ${mb(t.heap).padStart(7)}  ${t.scale.toFixed(2).padStart(7)}  ${String(t.shadowed).padStart(8)}  ${String(t.radiance).padStart(8)}  ${t.n}`);
+  }
+  return { ok, notes };
+}, true);
+
+// ---- 4e. budgets (docs/PERF_BUDGET.md, "Budgets that fail the build"): download size and memory at fixed phases
+
+// Download: every file the page fetches, gzip level 6 each (what the Pages host serves), from the repo files; the pack is
+// the one index.html names. Memory: the survey bot (`--soak=survey`, soak_bot.gd; the tool behind docs/audit/PERF.md)
+// stops at the title, in Hearthvale and the six biomes, in a wild duel, in the tower (tier 2) and in a pack duel, and
+// prints the engine's monitors; this scenario reads, per stop, the bytes malloc has in use (mused, as perf-soak), Godot's
+// video memory (textures + buffers) and the draw calls (mean of 8 frames), and the wasm memory size over the whole run.
+// Limits: the highest of the PERF.md median and three 3 Dec 2026 runs of this scenario, plus 4 MB (malloc in use, rounded
+// up to a whole MB), plus 2 MB (video, rounded up to 0.5) or times 1.25 (draw calls, rounded up to 10); the Old Ruins and
+// the Ashlands get 5 and 3 MB (their readings spread more). The doc says how to change them. MB = 1048576.
+// Godot 4.5.2 (lane F1, 3 Dec 2026): the engine holds 3-8 MB more in malloc at every stop, so every malloc limit was set again
+// by the same rule from three runs on 4.5.2; so were the three video limits whose reading rose (the tower at both sizes, the
+// Full pack duel). The other video limits, the draw calls and the 96 MB memory size stay. The engine download limit fell.
+// Build 22 (lane J1, 3 Dec 2026): Cinderlight and the rigged characters became the default, so every limit was set again by
+// the same rule from three runs of that build (docs/PERF_BUDGET.md, "Build 22"): draw calls fell to between a third and
+// two thirds, video rose by 1.3 to 3.4 MB (five skinned bodies), malloc in use by 1 to 3 MB; the pack grew by 1.46 MB.
+const BUDGET = {
+  // 7 Dec 2026 (owner, card): tower and pack-duel malloc limits +3 MB at both sizes (the art build, PR 11, raised them about 3 MB).
+  // 7 Dec 2026 (owner): pack 4.85 -> 5.00 MB and total 13.95 -> 14.10, for the distinct foe bodies and the Build 25 art (docs/DECISIONS.md).
+  // 10 Dec 2026 (owner, card: two tiers; docs/PERF_BUDGET.md, "Two tiers"): the pack was split. Every device downloads the
+  // core pack (`pack`) and the engine; only the desktop tier (Full) also fetches the add-on (desk_<hash>.wasm: the textures
+  // only Full draws). `total` is what a phone downloads; `deskTotal` is that plus the add-on. Before the split: pack 5.12,
+  // total 14.27 (5.10 and 14.23 read; the core then read 2.06 and the add-on 3.04).
+  download: { pack: 2.60, engine: 9.00, total: 11.75, addon: 8.00, deskTotal: 19.75 },
+  // Music and ambience beds (audio/, tools/audio/CONTRACT.md): streamed by the page after start, so not in `total`. A player
+  // fetches one format, so the limit is per format: every .ogg together, and every .m4a together (raw MB; they do not gzip).
+  audio: { perFormat: 7.0 },
+  // Cutscene stills (art/*.webp at the site root, game/scripts/cutscene.gd): fetched only while a cutscene shows them, so
+  // not in `total` either. 15 stills at 1280 wide, quality 70, were 1.40 MB (6 Dec 2026).
+  stills: 2.0,
+  runs: [
+    {
+      // The desktop tier (10 Dec 2026, owner: "one that can use what's needed"): one roomy ceiling for every stop instead
+      // of the reading plus a little, so desktop features stop competing with the phone's limits. What it still catches:
+      // a runaway (a leak shows in perf-soak, whose growth gates are the same for both tiers). Before: per-stop limits
+      // 61-74 MB malloc, 21-30.5 MB video, 110-360 draws, memory size 96 MB.
+      name: 'desktop (full) 817x645', view: { width: 817, height: 645, dpr: 1, audio: true }, quality: 'full', heap: 256,
+      // stop: [malloc in use MB, Godot video MB, draw calls]
+      phases: Object.fromEntries(['title', 'land-village', 'land-meadow', 'land-forest', 'land-marsh', 'land-quarry', 'land-ruins',
+        'land-ashlands', 'duel-solo', 'tower', 'duel-pack'].map((p) => [p, [128, 64, 500]])),
+    },
+    {
+      // The phone tier keeps its per-stop limits: the reading plus a little, set from three runs (docs/PERF_BUDGET.md).
+      // 7 Dec 2026 (owner, card): draw-call limits raised to the cel look's readings plus about 10% (cel is the default from Build 26).
+      // 10 Dec 2026 (owner, card): marsh 190 and forest 145 for the gear outline (PR 34, about +12 draws a stop); the Full
+      // limits raised on the same card (ruins 150, ashlands 130) are now under the desktop tier's one ceiling.
+      name: 'phone (safe) 844x390@2', view: { width: 844, height: 390, dpr: 2, audio: true }, quality: 'safe', heap: 96,
+      phases: {
+        'title': [60, 17.5, 185], 'land-village': [65, 21, 240], 'land-meadow': [66, 21, 190], 'land-forest': [64, 20, 145],
+        'land-marsh': [64, 20, 190], 'land-quarry': [65, 20, 230], 'land-ruins': [70, 25.5, 120], 'land-ashlands': [70, 25, 110],
+        'duel-solo': [71, 25, 320], 'tower': [58, 14.5, 155], 'duel-pack': [65, 19.5, 220],
+      },
+    },
+  ],
+  // A run must reach these stops; the others can be lost to a foe catching the bot (as in PERF.md) and are then only noted,
+  // but no more than two may be missing.
+  required: ['title', 'land-village', 'tower'],
+  maxMissing: 2,
+};
+
+function downloadSizes() {
+  const zlib = require('zlib');
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const files = new Set(['index.html', 'engine452.js', 'index.png', 'engine452.audio.worklet.js', 'engine452.audio.position.worklet.js']);
+  for (const m of html.matchAll(/"([\w-]*part\d+\.wasm)"/g)) files.add(m[1]);
+  const pack = (/realFetch\("(game_[0-9a-f]+\.wasm)"/.exec(html) || [])[1];
+  if (pack) files.add(pack);
+  for (const m of html.matchAll(/src="(loading\/[\w.-]+)"/g)) files.add(m[1]);  // the loading splash and logo (tools/build.py), when there are any
+  const desk = (/var DESK="(desk_[0-9a-f]+\.wasm)"/.exec(html) || [])[1];
+  const out = { pack: 0, engine: 0, total: 0, raw: 0, addon: 0, packFile: pack || null, deskFile: desk || null, missing: [] };
+  if (desk) {
+    const fp = path.join(ROOT, desk);
+    if (fs.existsSync(fp)) out.addon = zlib.gzipSync(fs.readFileSync(fp), { level: 6 }).length;
+    else out.missing.push(desk);
+  }
+  for (const f of files) {
+    const fp = path.join(ROOT, f);
+    if (!fs.existsSync(fp)) { out.missing.push(f); continue; }
+    const b = fs.readFileSync(fp);
+    const gz = zlib.gzipSync(b, { level: 6 }).length;
+    out.total += gz;
+    out.raw += b.length;
+    if (f === pack) out.pack += gz;
+    else if (/^[\w-]*part\d+\.wasm$/.test(f)) out.engine += gz;
+  }
+  return out;
+}
+
+// The streamed music and beds under audio/, by format (raw bytes; files fetched only when a track plays).
+function audioSizes() {
+  const out = { ogg: 0, m4a: 0, files: 0 };
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) walk(fp);
+      else {
+        const ext = path.extname(e.name).slice(1);
+        if (ext in out) { out[ext] += fs.statSync(fp).size; out.files++; }
+      }
+    }
+  };
+  walk(path.join(ROOT, 'audio'));
+  return out;
+}
+
+function surveyRows(lines) {
+  const rows = {};
+  for (const l of lines) {
+    if (!l.startsWith('SURVEY phase=')) continue;
+    const kv = {};
+    for (const part of l.slice(7).split(' ')) {
+      const e = part.indexOf('=');
+      if (e > 0) kv[part.slice(0, e)] = isNaN(Number(part.slice(e + 1))) ? part.slice(e + 1) : Number(part.slice(e + 1));
+    }
+    rows[kv.phase] = kv;
+  }
+  return rows;
+}
+
+scenario('budget', 'download size (gzip) per tier and, at fixed stops at 817x645 Full (desktop tier) and a phone-shaped Safe page (phone tier), malloc in use, video memory and draw calls under the limits in docs/PERF_BUDGET.md', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  const M = 1048576;
+  const line = (good, what, got, limit, unit) => { if (!good) ok = false; notes.push(`${good ? 'ok ' : 'BAD'} ${what}: ${got} ${unit} (limit ${limit})`); };
+  const d = downloadSizes();
+  if (d.missing.length || !d.packFile) { ok = false; notes.push(`FAIL: download: ${d.packFile ? '' : 'index.html names no pack; '}missing ${d.missing.join(', ') || 'nothing'}`); }
+  line(d.pack / M <= BUDGET.download.pack, `download, the core pack ${d.packFile} (gzip)`, (d.pack / M).toFixed(2), BUDGET.download.pack.toFixed(2), 'MB');
+  line(d.engine / M <= BUDGET.download.engine, 'download, the engine e452-part*.wasm (gzip)', (d.engine / M).toFixed(2), BUDGET.download.engine.toFixed(2), 'MB');
+  line(d.total / M <= BUDGET.download.total, `download, phone tier: every file but the add-on (gzip; ${(d.raw / M).toFixed(1)} MB raw)`, (d.total / M).toFixed(2), BUDGET.download.total.toFixed(2), 'MB');
+  line(d.addon / M <= BUDGET.download.addon, `download, desktop add-on ${d.deskFile || '(none)'} (gzip)`, (d.addon / M).toFixed(2), BUDGET.download.addon.toFixed(2), 'MB');
+  line((d.total + d.addon) / M <= BUDGET.download.deskTotal, 'download, desktop tier: every file and the add-on (gzip)', ((d.total + d.addon) / M).toFixed(2), BUDGET.download.deskTotal.toFixed(2), 'MB');
+  const au = audioSizes();
+  for (const f of ['ogg', 'm4a']) {
+    line(au[f] / M <= BUDGET.audio.perFormat, `streamed later, music and beds audio/**/*.${f} (raw)`, (au[f] / M).toFixed(2), BUDGET.audio.perFormat.toFixed(2), 'MB');
+  }
+  const artDir = path.join(ROOT, 'art');
+  const stills = fs.existsSync(artDir) ? fs.readdirSync(artDir).filter((f) => f.endsWith('.webp')).reduce((n, f) => n + fs.statSync(path.join(artDir, f)).size, 0) : 0;
+  line(stills / M <= BUDGET.stills, 'streamed later, cutscene stills and portraits art/*.webp (raw)', (stills / M).toFixed(2), BUDGET.stills.toFixed(2), 'MB');
+  // BUDGET_ONLY=download stops here (no browser); BUDGET_PRINT=1 also prints each run's readings in the shape of BUDGET.
+  if (process.env.BUDGET_ONLY === 'download') return { ok, notes };
+  for (const run of BUDGET.runs) {
+    const relay = await ctx.newRelay();
+    const c = await ctx.client(run.name, run.view);
+    c.quality = run.quality;
+    c.stopRe = /^SOAK (done|fail)/;
+    await c.start(ctx.base, ['--soak=survey'], [relay.url]);
+    const r = await waitUntil([c], () => c.find(/^SOAK (done|fail)/), 1200);
+    notes.push(...errorNotes([c]));
+    if (r !== 'ok' || c.find(/^SOAK fail/)) { ok = false; notes.push(`FAIL: ${run.name}: the survey did not finish (${c.find(/^SOAK fail/) || r})`); }
+    const rows = surveyRows(c.lines);
+    await c.close();
+    const missing = Object.keys(run.phases).filter((p) => !rows[p]);
+    const lost = missing.filter((p) => BUDGET.required.includes(p));
+    if (lost.length || missing.length > BUDGET.maxMissing) { ok = false; notes.push(`FAIL: ${run.name}: no reading at ${missing.join(', ')}`); }
+    else if (missing.length) notes.push(`note ${run.name}: no reading at ${missing.join(', ')} (the bot was caught there; allowed)`);
+    notes.push(`${run.name}:  stop        in use MB (limit)  video MB (limit)  draws (limit)  nodes  materials`);
+    let peak = 0;
+    const bad = [];
+    for (const [p, lim] of Object.entries(run.phases)) {
+      const g = rows[p];
+      if (!g) continue;
+      peak = Math.max(peak, g.heap || 0);
+      const got = [typeof g.mused === 'number' ? g.mused / M : NaN, g.vid / M, g.draw8];
+      const over = got.map((v, i) => !(v <= lim[i]));
+      ['malloc in use', 'video memory', 'draw calls'].forEach((k, i) => { if (over[i]) bad.push(`${p}: ${k} ${i < 2 ? got[i].toFixed(1) + ' MB' : got[i]}, limit ${lim[i]}`); });
+      const cell = (i) => `${(i < 2 ? got[i].toFixed(1) : String(got[i])).padStart(6)} (${String(lim[i]).padStart(4)})${over[i] ? '!' : ' '}`;
+      notes.push(`  ${over.some(Boolean) ? 'BAD' : 'ok '} ${p.padEnd(14)} ${cell(0)}     ${cell(1)}    ${cell(2)}  ${String(g.nc).padStart(5)}  ${g.mats === undefined ? '' : String(g.mats).padStart(5)}`);
+    }
+    if (process.env.BUDGET_PRINT) notes.push(`  readings: ${JSON.stringify(Object.fromEntries(Object.keys(run.phases).filter((p) => rows[p]).map((p) => [p, [Number((rows[p].mused / M).toFixed(1)), Number((rows[p].vid / M).toFixed(1)), rows[p].draw8]])))}`);
+    // Not limited, for a lane's before and after: bytes of malloc in use, bytes of video memory, resources alive, and the
+    // separate material objects the scene draws with (`mats`, soak_bot.gd).
+    if (process.env.BUDGET_PRINT) notes.push(`  detail [malloc bytes, video bytes, resources, materials]: ${JSON.stringify(Object.fromEntries(Object.keys(run.phases).filter((p) => rows[p]).map((p) => [p, [rows[p].mused, rows[p].vid, rows[p].res, rows[p].mats]])))}`);
+    if (Object.values(rows).some((g) => typeof g.mused !== 'number')) { ok = false; notes.push(`FAIL: ${run.name}: no malloc reading (other engine files? see dlmallocStateAddr)`); }
+    line(peak / M <= run.heap, `${run.name}: wasm memory size, peak`, (peak / M).toFixed(0), run.heap, 'MB');
+    if (bad.length) { ok = false; notes.push(`FAIL: ${run.name}: ${bad.length} reading(s) over the limit (marked ! above): ${bad.slice(0, 4).join('; ')}${bad.length > 4 ? '; ...' : ''}`); }
+  }
+  return { ok, notes };
+}, true);
+
+// ---- 4f. behaviour pins for the Stage 4 refactors (game/scripts/pin_bot.gd, `--pin=`; pinned texts in tools/pins/)
+
+// Each pin is a text the game writes about itself, in two parts. `look` must match the pinned file letter for letter (the
+// content tables and every enemy the game can build; every figure's nodes, meshes, materials and poses; a scene's drawn
+// surfaces by mesh and material). `cost` (separate material and mesh objects, nodes, draw calls) may fall and must not
+// rise. A refactor that is meant to change nothing leaves `look` alone; one that shares materials or meshes lowers `cost`.
+//   PIN_UPDATE=1 node tools/check.js pin     rewrite tools/pins/*.json from this build (after reading the differences:
+//                                            a changed `look` is a changed game, and belongs in the lane report)
+// On a mismatch the new text is left in the system temp folder (ashgrave-pins/NAME.json) to diff against the pinned one.
+const PIN_DIR = path.join(ROOT, 'tools', 'pins');
+// Share by which a cost may read higher without failing: the per-frame counts move a little with what is in view.
+const PIN_COST_SLACK = { draw_calls: 0.05, objects_drawn: 0.05, primitives: 0.05 };
+
+function pinCompose(look, cost) { return `{"cost": ${JSON.stringify(JSON.parse(cost))},\n"look": ${look}\n}\n`; }
+function pinSplit(text) {
+  const nl = text.indexOf('\n');
+  return { cost: JSON.parse(text.slice('{"cost": '.length, nl - 1)), look: text.slice(nl + 1 + '"look": '.length, text.length - 3) };
+}
+// Up to `max` places where two parsed texts differ, as "path: old -> new".
+function pinDiff(a, b, max = 8) {
+  const out = [];
+  const show = (v) => (v === undefined ? '(absent)' : JSON.stringify(v).slice(0, 90));
+  const walk = (x, y, at) => {
+    if (out.length >= max) return;
+    if (x && y && typeof x === 'object' && typeof y === 'object' && Array.isArray(x) === Array.isArray(y)) {
+      for (const k of [...new Set([...Object.keys(x), ...Object.keys(y)])]) walk(x[k], y[k], at ? `${at}.${k}` : k);
+    } else if (JSON.stringify(x) !== JSON.stringify(y)) out.push(`${at}: ${show(x)} -> ${show(y)}`);
+  };
+  walk(a, b, '');
+  return out;
+}
+function pinCheck(name, got, notes) {
+  if (!got || typeof got.look !== 'string') { notes.push(`FAIL: ${name}: the game wrote no pin text`); return false; }
+  const file = path.join(PIN_DIR, `${name}.json`);
+  const text = pinCompose(got.look, got.cost);
+  if (process.env.PIN_UPDATE) {
+    fs.mkdirSync(PIN_DIR, { recursive: true });
+    const same = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text;
+    if (!same) fs.writeFileSync(file, text);
+    notes.push(`${name}: ${same ? 'unchanged' : 'written to tools/pins/' + name + '.json'} (${text.length} bytes)`);
+    return true;
+  }
+  if (!fs.existsSync(file)) { notes.push(`FAIL: ${name}: no pinned file tools/pins/${name}.json (PIN_UPDATE=1 writes it)`); return false; }
+  const old = pinSplit(fs.readFileSync(file, 'utf8'));
+  const cost = JSON.parse(got.cost);
+  let ok = true;
+  if (old.look !== got.look) {
+    ok = false;
+    const dir = path.join(require('os').tmpdir(), 'ashgrave-pins');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${name}.json`), text);
+    let diffs = [];
+    try { diffs = pinDiff(JSON.parse(old.look), JSON.parse(got.look)); } catch (e) { diffs = [`not JSON: ${e.message}`]; }
+    if (!diffs.length) {
+      // Same values to JSON: a whole number became a fraction or the other way (3 against 3.0), which the text keeps apart.
+      const a = old.look.split('\n'), b = got.look.split('\n');
+      const i = a.findIndex((l, k) => l !== b[k]);
+      diffs = [`number type or layout only, first at line ${i + 1}: ${String(a[i]).trim().slice(0, 80)} -> ${String(b[i]).trim().slice(0, 80)}`];
+    }
+    notes.push(`FAIL: ${name}: look differs from tools/pins/${name}.json (new text: ${path.join(dir, name + '.json')})`, ...diffs.map((d) => `      ${d}`));
+  } else notes.push(`ok  ${name}: look identical (${got.look.length} bytes)`);
+  for (const [k, was] of Object.entries(old.cost)) {
+    const now = cost[k];
+    const lim = was * (1 + (PIN_COST_SLACK[k] || 0));
+    if (!(now <= lim)) { ok = false; notes.push(`FAIL: ${name}: cost ${k} rose: ${was} -> ${now}`); }
+    else if (now < was * (1 - (PIN_COST_SLACK[k] || 0))) notes.push(`note ${name}: cost ${k} fell: ${was} -> ${now} (PIN_UPDATE=1 keeps the gain)`);
+    else notes.push(`ok  ${name}: cost ${k} ${now} (pinned ${was})`);
+  }
+  return ok;
+}
+// One page with the pin bot; returns what it wrote, by pin name.
+async function pinRun(ctx, args, seconds, notes, look) {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('pin');
+  c.quality = 'full';
+  if (look) c.look = look;
+  await c.start(ctx.base, args, [relay.url]);
+  const r = await waitUntil([c], () => c.find(/^PIN finished/), seconds);
+  notes.push(...errorNotes([c]));
+  if (r !== 'ok') notes.push(`FAIL: no "PIN finished" within ${seconds}s (${r}) for ${args.join(' ')}`);
+  const got = r === 'ok' ? await c.page.evaluate(() => window.__pin || {}).catch(() => ({})) : {};
+  const clean = r === 'ok' && c.errors.length === 0;
+  await c.close();
+  return { got, clean };
+}
+
+scenario('pin-content', 'content tables (items, quests, skills, recipes, shop, land, tower, tuning) and every enemy the game builds match tools/pins/content.json', async (ctx) => {
+  const notes = [];
+  const { got, clean } = await pinRun(ctx, ['--pin=content'], 180, notes);
+  const ok = pinCheck('content', got.content, notes);
+  return { ok: ok && clean, notes };
+});
+
+// Since Build 22 the game's figures are rigs; PlaceholderVisual, which this pin describes, draws only the fallback look
+// (?look=classic, kept for one release). The pin runs in that look, so figures.json is the file Build 21 had: it proves
+// the fallback's figures are the ones players knew. The rigs are covered by `rig` (the contract) and by `pin-scenes`
+// (every drawn surface of three views, villagers and the heir among them).
+scenario('pin-figures', 'the fallback look\'s character builder (?look=classic): every figure\'s nodes, meshes, materials and poses match tools/pins/figures.json; material and mesh objects do not rise', async (ctx) => {
+  const notes = [];
+  const { got, clean } = await pinRun(ctx, ['--pin=figures'], 300, notes, 'classic');
+  const ok = pinCheck('figures', got.figures, notes);
+  return { ok: ok && clean, notes };
+});
+
+// The land's and the tower's HUD (world_hud.gd, lane N2): every screen drawn on a stand-in world, as a hash of its pixels,
+// and what taps, keys and the thumb stick do on each, in the default look (hud.json) and in the fallback (hud-classic.json).
+scenario('pin-hud', 'the land and tower HUD (world_hud.gd) on a stand-in world: every screen\'s pixels at two sizes, and what taps, keys and the stick do, match tools/pins/hud*.json in both looks', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  for (const [name, look] of [['hud', null], ['hud-classic', 'classic']]) {
+    const { got, clean } = await pinRun(ctx, ['--pin=hud'], 240, notes, look);
+    ok = pinCheck(name, got.hud, notes) && clean && ok;
+  }
+  return { ok, notes };
+});
+
+const PIN_SCENES = ['g3-hearthvale', 'g3-greywood', 'tower-hall'];
+scenario('pin-scenes', 'Hearthvale, Greywood and the tower hall at Full in the default look (the cel look since Build 26, rigs): drawn surfaces by mesh and material match tools/pins/scene-*.json; objects and draw calls do not rise', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  for (const g of PIN_SCENES) {
+    const { got, clean } = await pinRun(ctx, [`--golden=${g}`, '--pin=scene'], 240, notes);
+    ok = pinCheck(`scene-${g}`, got[`scene-${g}`], notes) && clean && ok;
+  }
+  return { ok, notes };
+});
+
+// ---- 5 and 6. two players
+
+// Two clients, one browser each, on `relayCount` shared local relays. Passes
+// when both print "PVP done" and every relay saw exactly one challenge, one
+// accept, one dead and as many res as atk.
+async function pvp(ctx, relayCount) {
+  const relays = [];
+  for (let i = 0; i < relayCount; i++) relays.push(await ctx.newRelay());
+  const urls = relays.map((r) => r.url);
+  const a = await ctx.client('A');
+  const b = await ctx.client('B');
+  a.stopRe = /^PVP done/;
+  b.stopRe = /^PVP done/;
+  await Promise.all([a.start(ctx.base, ['--autoplay=pvp_a'], urls), b.start(ctx.base, ['--autoplay=pvp_b'], urls)]);
+  const r = await waitUntil([a, b], () => a.find(/^PVP done/) && b.find(/^PVP done/), 420);
+  await sleep(1500);
+  const notes = errorNotes([a, b]);
+  let ok = r === 'ok';
+  if (r === 'timeout') notes.push(`PVP done missing: A ${a.find(/^PVP done/) ? 'done' : 'not done'}, B ${b.find(/^PVP done/) ? 'done' : 'not done'}`);
+  if (ok) {
+    const wa = /won=(true|false)/.exec(a.find(/^PVP done/))[1];
+    const wb = /won=(true|false)/.exec(b.find(/^PVP done/))[1];
+    if (wa === wb) { ok = false; notes.push(`both players report won=${wa}`); }
+  }
+  relays.forEach((relay, i) => {
+    const k = relay.counts;
+    const n = (x) => k[x] || 0;
+    const tag = relays.length > 1 ? `relay ${i + 1}: ` : '';
+    notes.push(`${tag}saw ${JSON.stringify(k)}`);
+    const wrong = [];
+    if (n('atk') < 1) wrong.push('no atk');
+    // Every attack is owed one result from the other player, with one exception. A player who dies
+    // sends "dead" and the winner's duel ends the moment it arrives (duel_pvp.gd, "dead": the foe's
+    // state goes DEAD, which drops a swing still in windup or waiting in the queue). So the dying
+    // player's last attack, if it was sent after the winner's last result and before "dead", was
+    // still in flight when the duel ended and is owed nothing: nobody sees it (the dying player has
+    // already lost, the winner has already won). Only that one attack is forgiven; every other
+    // attack must have its result, and the winner's attacks always do.
+    const sent = relay.log.filter((l) => l.k === 'atk' || l.k === 'res' || l.k === 'dead');
+    const dead = sent.find((l) => l.k === 'dead');
+    const per = (k, from) => sent.filter((l) => l.k === k && (from === undefined ? true : l.from === from)).length;
+    let inFlight = 0;
+    if (dead) {
+      const lastRes = sent.filter((l) => l.k === 'res' && l.from !== dead.from).pop();
+      const lastAtk = sent.filter((l) => l.k === 'atk' && l.from === dead.from).pop();
+      if (lastAtk && lastAtk.t <= dead.t && (!lastRes || lastRes.t < lastAtk.t)) inFlight = 1;
+    }
+    if (n('res') + inFlight !== n('atk')) {
+      wrong.push(`res ${n('res')} != atk ${n('atk')}`);
+      // Name the missing message: the end of the relay's traffic, oldest first.
+      notes.push(`${tag}last messages: ${sent.slice(-12).map((l) => `${l.t.toFixed(2)}s ${l.k}${l.o ? ':' + l.o : ''} ${l.from.slice(-3)} ${l.mid}`).join(' | ')}`);
+    } else if (inFlight) {
+      notes.push(`${tag}last attack of the player who died was in flight when the duel ended: no result owed`);
+    }
+    if (dead) {
+      const ids = [...new Set(sent.filter((l) => l.k !== 'dead').map((l) => l.from))];
+      for (const id of ids) {
+        const other = ids.find((x) => x !== id);
+        const owedBack = per('atk', id) - (id === dead.from ? inFlight : 0);
+        if (other && per('res', other) !== owedBack) wrong.push(`${other.slice(-3)} answered ${per('res', other)} of the ${owedBack} attacks owed by ${id.slice(-3)}`);
+      }
+    }
+    for (const x of ['challenge', 'accept', 'dead']) if (n(x) !== 1) wrong.push(`${x} x${n(x)}, wanted 1`);
+    if (wrong.length) { ok = false; notes.push(`${tag}${wrong.join('; ')}`); }
+  });
+  return { ok, notes };
+}
+
+// ---- 3b. Act 1 quest bot (docs/story/ACT1.md) and old-save compatibility
+
+// Plays Act 1 from a fresh save through the real talk, kill, find and win hooks (game/scripts/overworld_bot.gd,
+// world_bot.gd). Two runs, so that every choice is taken once: --pick=0 then --pick=1.
+scenario('act1', 'quest bot plays Act 1 start to finish: every quest started and completed in order, text fits its boxes', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  for (const pick of [0, 1]) {
+    const res = await solo(ctx, {
+      args: ['--autoplay=gather', '--questbot=act1', `--pick=${pick}`], finish: /^ACT1 (DONE|FAILED)/, seconds: 1500,
+      verify: (lines) => {
+        const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+        if (bad.length) return bad.slice(0, 3).join(' | ');
+        if (!lines.some((l) => /^ACT1 DONE quests=12\/12 /.test(l))) return 'did not finish 12 of 12 Act 1 quests';
+        const started = lines.filter((l) => /^QUEST start /.test(l)).length;
+        const done = lines.filter((l) => /^QUEST done /.test(l)).length;
+        if (started !== 12 || done !== 12) return `quest log: ${started} started, ${done} done`;
+        const order = lines.filter((l) => /^QUEST done /.test(l)).map((l) => l.split(' ')[2]);
+        if (order.indexOf('a1_hand') < order.indexOf('oath') || order.indexOf('a1_hand') < order.indexOf('a1_thirty_first')) return 'a1_hand completed before its requirements';
+        if (order.indexOf('a1_stair') < order.indexOf('a1_hand')) return 'a1_stair completed before a1_hand';
+        if (order.indexOf('a1_bone') < order.indexOf('forge')) return 'a1_bone completed before forge';
+        return null;
+      },
+    });
+    ok = ok && res.ok;
+    notes.push(`pick ${pick}: ${res.ok ? 'ok' : 'FAILED'}`);
+    notes.push(...res.notes);
+    if (!res.ok) break;
+  }
+  return { ok, notes };
+}, true);
+
+// Act 2, part one, from Act 1 finished (game/scripts/overworld_bot.gd, `--questbot=act2`). The main line and the
+// nine side quests are played through the real talk, kill, reach and bring hooks; the tower's relics and Wardens are
+// set by hand. Text fit is audited, quest starts and finishes are logged in order, and each choice must show its
+// consequence where the story reads it. Three runs take every choice: a2 --pick=0 (kind road: tell, read, post,
+// burn), a2 --pick=1 (give, hold, bury, silent) and a2keep --pick=2 (keep, keep, the other Act 1 flags, bloodline 2).
+function act2Verify(want) {
+  return (lines) => {
+    const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+    if (bad.length) return bad.slice(0, 3).join(' | ');
+    const fin = lines.find((l) => /^ACT2 (DONE|FAILED) /.test(l));
+    if (!fin || !fin.startsWith(`ACT2 DONE quests=${want}/14 `)) return `finished with: ${fin}`;
+    const started = lines.filter((l) => /^QUEST start (a2_|side_)/.test(l)).map((l) => l.split(' ')[2]);
+    const done = lines.filter((l) => /^QUEST done (a2_|side_)/.test(l)).map((l) => l.split(' ')[2]);
+    if (started.length !== want || done.length !== want) return `quest log: ${started.length} started, ${done.length} done`;
+    const order = (a, b) => done.indexOf(a) < done.indexOf(b);
+    if (!order('a2_ending', 'a2_rune')) return 'a2_rune finished before a2_ending';
+    if (!order('side_thralls', 'side_marigold')) return 'side_marigold finished before side_thralls';
+    if (!order('a2_rune', 'side_lie')) return 'side_lie finished before a2_rune';
+    // The new cast (quests_cast.json, docs/story/CAST.md): all six, after Act 2's.
+    const cast = lines.filter((l) => /^QUEST done cast_/.test(l)).map((l) => l.split(' ')[2]);
+    if (cast.length !== 6) return `cast quests done: ${cast.join(', ') || 'none'} (want 6)`;
+    return null;
+  };
+}
+scenario('act2', 'quest bot plays Act 2, part one, from Act 1 finished: 14 quests in order, choices show their consequence; then the six of the new cast', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  for (const pick of [0, 1]) {
+    const res = await solo(ctx, {
+      args: ['--autoplay=gather', '--questbot=act2', '--seed=a2', `--pick=${pick}`], finish: /^ACT2 (DONE|FAILED)/, seconds: 1500,
+      verify: act2Verify(14),
+    });
+    ok = ok && res.ok;
+    notes.push(`pick ${pick}: ${res.ok ? 'ok' : 'FAILED'}`);
+    notes.push(...res.notes);
+    if (!res.ok) break;
+  }
+  return { ok, notes };
+}, true);
+
+// Act 1 ended the other way (Warden's words kept, bribe taken, oath ended, a second heir): the Trader never opens,
+// and every line that reads those flags must pick its other branch.
+scenario('act2-keep', 'Act 2, part one after the other Act 1 ending (keep, bribe, end, bloodline 2): 13 quests, keep branches', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather', '--questbot=act2', '--seed=a2keep', '--pick=2'], finish: /^ACT2 (DONE|FAILED)/, seconds: 1500,
+  verify: act2Verify(13),
+}), true);
+
+// The same act with the page reloaded three times on the way (after a talk step, in the middle of a kill count,
+// after the tablet is found in the tower), the game continuing from what it saved. With WRITE_FIXTURES=1 the saves
+// it printed before each reload are kept as tools/fixtures/played-*.json.
+scenario('act1-reload', 'Act 1 with saving on and three page reloads mid-act, continuing from the save', async (ctx) => {
+  const res = await solo(ctx, {
+    args: ['--autoplay=gather', '--questbot=act1', '--reload'], finish: /^ACT1 (DONE|FAILED)/, seconds: 2400,
+    verify: (lines) => {
+      const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+      if (bad.length) return bad.slice(0, 3).join(' | ');
+      const fin = lines.find((l) => /^ACT1 DONE quests=12\/12 /.test(l));
+      if (!fin) return 'did not finish 12 of 12 Act 1 quests';
+      const m = fin.match(/reloads=(\d+)/);
+      if (!m || Number(m[1]) < 3) return `only ${m && m[1]} reloads`;
+      const dumps = lines.filter((l) => /^SAVEDUMP /.test(l));
+      if (dumps.length < 3) return `only ${dumps.length} saves dumped`;
+      if (process.env.WRITE_FIXTURES) {
+        for (const d of dumps) { const [, name, json] = d.match(/^SAVEDUMP (\w+) (.*)$/); fs.writeFileSync(path.join(ROOT, 'tools', 'fixtures', `played-${name}.json`), json); }
+      }
+      return null;
+    },
+  });
+  return res;
+}, true);
+
+// Dying in the tower with a1_stair open (a weak hero: a new heir starts, nothing is paid, the quest can still be
+// finished and pays once), and the veteran who already holds the tablet and beat the Warden before a1_stair.
+scenario('act1-die', 'a1_stair open, the hero dies in the tower: new heir, quest kept, paid once when finished', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather', '--questbot=act1', '--seed=die'], finish: /^ACT1 (DONE|FAILED)/, seconds: 1500,
+  verify: (lines) => {
+    const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+    if (bad.length) return bad.slice(0, 3).join(' | ');
+    if (!lines.some((l) => /^CHECK ok died in the tower/.test(l))) return 'the hero did not die in the tower';
+    return lines.some((l) => /^ACT1 DONE quests=12\/12 .*bloodline=2/.test(l)) ? null : 'did not finish as the second heir';
+  },
+}), true);
+
+scenario('act1-vet', 'relic held and Warden beaten before a1_stair is offered: steps pass at once, one line of dialogue', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather', '--questbot=act1', '--seed=vet'], finish: /^ACT1 (DONE|FAILED)/, seconds: 300,
+  verify: (lines) => {
+    const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+    if (bad.length) return bad.slice(0, 3).join(' | ');
+    return lines.some((l) => /^CHECK ok veteran: the box shows only/.test(l)) ? null : 'veteran checks did not run';
+  },
+}));
+
+// A wild duel starts beside a quest NPC; taps on the duel's dodge buttons and the world act button must not talk.
+scenario('duel-touch', 'taps during a duel next to a quest NPC change no quest state and open no dialogue', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather', '--questbot=touch'], finish: /^TOUCH (DONE|FAILED)/, seconds: 240,
+  verify: (lines) => {
+    const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+    return bad.length ? bad.slice(0, 3).join(' | ') : (lines.some((l) => /^TOUCH DONE/.test(l)) ? null : 'touch test failed');
+  },
+}));
+
+// Drop tables and ground loot (game/scripts/loot.gd, overworld_loot.gd; docs/CONTENT_DATA.md "Loot"): seeded rolls repeat,
+// the brief's chances hold, boss and Jamsheed tables; then real land fights whose drops lie on the ground in their
+// table's rarity, are picked up by walking onto them, and survive a save and a load.
+scenario('loot', 'kills drop from their tables onto the ground in the right rarity; walking over picks them up into the bag and the save', (ctx) => solo(ctx, {
+  args: ['--autoplay=gather', '--questbot=loot', '--loot-seed=7'], finish: /^LOOTBOT (DONE|FAILED)/, seconds: 600,
+  verify: (lines) => {
+    const bad = lines.filter((l) => /^ACT1 FAIL /.test(l));
+    if (bad.length) return bad.slice(0, 3).join(' | ');
+    return lines.some((l) => /^LOOTBOT DONE/.test(l)) ? null : 'the loot bot did not finish';
+  },
+}));
+
+// Loads saves from other builds (hand-made then exported from Build 13: tools/fixtures/old-*.json; and played ones
+// from the act1-reload run: played-*.json) and checks that each quest is at the same step with the same text, that
+// the open old quests can be finished by walking, talking and fighting as a player does (with gold and items paid),
+// and that an unknown quest id in the save is ignored and kept.
+scenario('quest-save', 'saves from earlier builds keep their quest progress step for step and play on', async (ctx) => {
+  const dir = path.join(ROOT, 'tools', 'fixtures');
+  const texts = JSON.parse(fs.readFileSync(path.join(dir, 'old_step_texts.json'), 'utf8'));
+  const OLD = ['forge', 'line', 'poach', 'mire', 'oath'];
+  const notes = [];
+  let ok = true;
+  for (const f of fs.readdirSync(dir).filter((n) => /^(old|played)-.*\.json$/.test(n)).sort()) {
+    const raw = fs.readFileSync(path.join(dir, f), 'utf8');
+    const save = JSON.parse(raw);
+    const wantQ = save.quests || {};
+    const relay = await ctx.newRelay();
+    const c = await ctx.client('save');
+    // The fixture's own stamp is old; a recent one makes the game treat the save as a session in progress.
+    c.seed = JSON.stringify({ ...save, stamp: Date.now() });
+    c.stopRe = /^QSAVE END/;
+    await c.start(ctx.base, ['--autoplay=gather', '--questbot=save'], [relay.url]);
+    const r = await waitUntil([c], () => c.find(/^QSAVE END/), 400);
+    const problems = [...errorNotes([c])];
+    if (r !== 'ok') problems.push(`no QSAVE END (${r})`);
+    else {
+      for (const id of c.lines.filter((l) => /^QSAVE state /.test(l)).map((l) => l.split(' ')[2])) {
+        const want = wantQ[id];
+        const got = c.lines.find((l) => l.startsWith(`QSAVE state ${id} `));
+        if (!want) { if (OLD.includes(id) && !/ none$/.test(got)) problems.push(`${id}: expected no entry, got ${got}`); continue; }
+        const m = got.match(/step=(\d+) count=(\d+) done=(\w+) text=(.*)$/);
+        if (!m) { problems.push(`${id}: no state line: ${got}`); continue; }
+        if (Number(m[1]) !== want.step || Number(m[2]) !== want.count || (m[3] === 'true') !== want.done) problems.push(`${id}: saved step ${want.step}/${want.count}/${want.done}, loaded ${m[1]}/${m[2]}/${m[3]}`);
+        if (OLD.includes(id)) {
+          const wantText = want.done ? 'Complete' : texts[id][want.step];
+          if (m[4] !== wantText) problems.push(`${id}: step text changed: ${m[4].slice(0, 50)}`);
+        }
+        if ((OLD.includes(id) || /^(a2_|side_)/.test(id)) && !want.done && !save.in_tower) {
+          if (!c.lines.some((l) => l.startsWith(`QSAVE finished ${id} done=true paid=true item=true`))) problems.push(`${id}: could not be finished from step ${want.step} (${c.lines.find((l) => l.startsWith(`QSAVE finished ${id} `))})`);
+        }
+      }
+      const gl = c.lines.find((l) => l.startsWith('QSAVE gold='));
+      if (!gl || !gl.startsWith(`QSAVE gold=${save.gold} `)) problems.push(`gold changed on load: ${gl}`);
+      if (save.in_tower !== undefined && !gl.includes(`in_tower=${!!save.in_tower}`)) problems.push(`in_tower changed on load: ${gl}`);
+      if (save.loop !== undefined && !gl.includes(`loop=${save.loop} `)) problems.push(`loop changed on load: ${gl}`);
+      if (save.bloodline !== undefined && !gl.includes(`bloodline=${save.bloodline} `)) problems.push(`bloodline changed on load: ${gl}`);
+      const after = JSON.parse(await c.page.evaluate(() => localStorage.getItem('ashgrave_save_v1')));
+      for (const id of Object.keys(wantQ)) {
+        if (OLD.includes(id) || /^(a\d_|side_)/.test(id)) continue;
+        if (JSON.stringify(after.quests[id]) !== JSON.stringify(wantQ[id])) problems.push(`unknown quest ${id} was not kept: ${JSON.stringify(after.quests[id])}`);
+      }
+      if (!Array.isArray(after.lore)) problems.push('lore key missing after save');
+    }
+    await c.close();
+    notes.push(`${f}: ${problems.length ? 'FAILED' : 'ok'}`);
+    for (const p of problems) { notes.push(`  ${p}`); ok = false; }
+  }
+  return { ok, notes };
+}, true);
+
+scenario('pvp', 'two players duel through one relay', (ctx) => pvp(ctx, 1), true);
+scenario('pvp-2relay', 'two players duel through the same two relays, duplicates dropped', (ctx) => pvp(ctx, 2), true);
+
+// ---- 7. RigVisual contract (docs/RIG_PLAN.md R1, docs/CHAR_PROOF.md): since Build 22 the rig is every figure of the
+// default look, so this runs on the release pack. The look test runs the check on its own 240 Hz clock (not frames),
+// so the timings below do not depend on how slowly software WebGL draws.
+scenario('rig', 'RigVisual, the figures of the default look: every contract action lands its key pose on time (section play, blends, reverse), contact 0.05 s after strike, windup tips on their sides, gear follows the hand, the five bodies agree, caches load once and nothing leaks, walking after an action, texture budget', async (ctx) => {
+  let seen = [];
+  const res = await solo(ctx, {
+    args: ['--looktest=rig-check'], finish: /^LOOKTEST rig-check ok=/, seconds: 180,
+    verify: (lines) => {
+      seen = lines;
+      const rc = lines.filter((l) => /^RIGCHECK /.test(l));
+      const actions = rc.filter((l) => /^RIGCHECK action /.test(l));
+      const bad = actions.filter((l) => !/ ok$/.test(l));
+      if (actions.length < 34) return `only ${actions.length} action lines (want 32 sequence actions + reparent + tween)`;
+      if (bad.length) return `late or missed key poses: ${bad.slice(0, 3).join(' | ')}`;
+      const fails = rc.filter((l) => /^RIGCHECK FAIL/.test(l));
+      if (fails.length) return fails.slice(0, 3).join(' | ');
+      if (!lines.some((l) => /^RIGCHECK /.test(l))) return 'no RIGCHECK lines: does this pack hold the rig?';
+      const contacts = rc.filter((l) => /^RIGCHECK contact /.test(l));
+      if (contacts.length < 4 || contacts.some((l) => !/ ok$/.test(l))) return `strike contact: ${contacts.join(' | ')}`;
+      for (const want of [/^RIGCHECK windup_distinct /, /^RIGCHECK windup_side screen LEFT=true .*RIGHT=true .*OVER=true .*THRUST=true/, /^RIGCHECK clash_point /,
+        /^RIGCHECK unknown_action ignored=true/, /^RIGCHECK own_blade attached=true/, /^RIGCHECK thrall_blade attached=true/, /^RIGCHECK bases_agree /,
+        /^RIGCHECK caches /, /^RIGCHECK budget /, /^RIGCHECK leak_after_rebuilds /, /^RIGCHECK leak_after_release /, /^RIGCHECK natural /, /^RIGCHECK done ok=true/, /^LOOKTEST rig-check ok=true/]) {
+        if (!lineOf(lines, want)) return `missing ${want}`;
+      }
+      const wd = /min_hand_pair=([\d.]+)/.exec(lineOf(lines, /^RIGCHECK windup_distinct /));
+      if (!wd || Number(wd[1]) < 0.25) return `windup hand positions too close: ${lineOf(lines, /^RIGCHECK windup_distinct /)}`;
+      const wa = rc.filter((l) => /^RIGCHECK walk_after /.test(l));
+      if (wa.length < 3 || wa.some((l) => !/ ok$/.test(l))) return `walking after an action: ${wa.join(' | ')}`;
+      return null;
+    },
+  });
+  // The figures the plan asked for, so a pass also shows them.
+  const shown = [];
+  for (const re of [/^LOOKTEST rig-check /, /^RIGCHECK windup_side /, /^RIGCHECK windup_distinct /, /^RIGCHECK own_blade /, /^RIGCHECK thrall_blade /,
+    /^RIGCHECK bases_agree /, /^RIGCHECK clash_point /, /^RIGCHECK caches/, /^RIGCHECK budget /, /^RIGCHECK leak_/, /^RIGCHECK natural /, /^RIGCHECK gait speed/, /^RIGCHECK walk_after /, /^RIGCHECK done /]) shown.push(...seen.filter((l) => re.test(l)));
+  return { ok: res.ok, notes: [...res.notes, ...shown.map((l) => `saw: ${l.slice(0, 150)}`)] };
+});
+
+// ---- 8. The rig in the world: the hero is a RigVisual at Full and at Safe quality (the phone gets the new characters
+// too); entering and leaving the land and the tower leaks nothing; and the classic look never loads the rig.
+scenario('rig-cycle', 'the hero is the rig at Full and at Safe quality and the primitive one in the classic look (which loads no rig script); six scene changes between land and tower leak nothing', async (ctx) => {
+  const notes = [];
+  const run = async (label, args, quality, look) => {
+    const relay = await ctx.newRelay();
+    const c = await ctx.client(label);
+    if (quality) c.quality = quality;
+    if (look) c.look = look;
+    c.stopRe = /^RIGCYCLE done/;
+    await c.start(ctx.base, args, [relay.url]);
+    const r = await waitUntil([c], () => c.find(/^RIGCYCLE done/), 150);
+    const rows = c.lines.filter((l) => /^RIGCYCLE \d/.test(l)).map((l) => {
+      const o = { scene: /^RIGCYCLE \d+ (\w+)/.exec(l)[1], hero: /hero=(\w+)/.exec(l)[1], loaded: /rig_loaded=(\w+)/.exec(l)[1] === 'true' };
+      for (const k of ['objects', 'resources', 'nodes', 'orphans', 'tex', 'vid', 'draws']) o[k] = Number(new RegExp(`${k}=(\\d+)`).exec(l)[1]);
+      return o;
+    });
+    const errs = errorNotes([c]);
+    await c.close();
+    if (r !== 'ok') notes.push(`${label}: no RIGCYCLE done (${r})`);
+    notes.push(...errs);
+    return rows;
+  };
+  const on = await run('full', ['--rigcycle=3'], 'full');
+  const safe = await run('safe', ['--rigcycle=3'], 'safe');
+  const off = await run('classic', ['--rigcycle=2'], 'full', 'classic');
+  let ok = notes.length === 0;
+  const bad = (m) => { ok = false; notes.push(m); };
+  if (off.length !== 4 || on.length !== 6 || safe.length !== 6) bad(`rows: classic ${off.length}, full ${on.length}, safe ${safe.length}`);
+  else {
+    if (off.some((r) => r.hero !== 'primitive' || r.loaded)) bad('in the classic look the hero is not primitive or the rig script was loaded');
+    if (on.some((r) => r.hero !== 'rig' || !r.loaded)) bad('at Full the hero is not the rig in land and tower');
+    if (safe.some((r) => r.hero !== 'rig' || !r.loaded)) bad('at Safe the hero is not the rig in land and tower');
+    // Land arrivals 3 and 5, tower arrivals 4 and 6, against the first visit that settled (the very first visit makes a few lazy
+    // resources): nothing grows, at either level.
+    for (const [n, rows] of [['full', on], ['safe', safe]]) for (const [a, b] of [[2, 4], [3, 5]]) {
+      const x = rows[a], y = rows[b];
+      if (y.resources > x.resources || y.tex > x.tex || y.orphans > x.orphans || y.nodes > x.nodes + 5 || y.objects > x.objects + 40 || y.vid > x.vid + 65536) bad(`${n} run grows between arrival ${a + 1} and ${b + 1}: ${JSON.stringify(x)} -> ${JSON.stringify(y)}`);
+    }
+  }
+  for (const [n, rows] of [['classic', off], ['full', on], ['safe', safe]]) for (const r of rows.slice(0, 2)) notes.push(`saw: ${n} ${r.scene} hero=${r.hero} rig_loaded=${r.loaded} objects=${r.objects} resources=${r.resources} nodes=${r.nodes} tex=${r.tex} vid=${r.vid} draws=${r.draws}`);
+  return { ok, notes };
+}, true);
+
+// ---- 9. The fallback: `?look=classic` is the game as it looked up to Build 21 (kept for one release). It must load, show
+// the primitive hero and fight a duel to a result.
+scenario('classic', 'the fallback look (?look=classic, kept for one release): the land loads with the primitive hero and a bot wins a duel in it', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  for (const [label, args, finish, want] of [
+    ['land', ['--autoplay=pvp_a'], /^LAND /, / hero=primitive\b/],
+    ['duel', ['--autoplay=x', '--wild=thrall'], /^RESULT /, /^RESULT win Field Thrall /]]) {
+    const relay = await ctx.newRelay();
+    const c = await ctx.client(label);
+    c.look = 'classic';
+    c.stopRe = finish;
+    await c.start(ctx.base, args, [relay.url]);
+    const r = await waitUntil([c], () => c.find(finish), 150);
+    const line = c.find(finish);
+    notes.push(...errorNotes([c]));
+    if (r !== 'ok' || !line) { ok = false; notes.push(`${label}: no line matching ${finish} (${r})`); }
+    else if (!want.test(line)) { ok = false; notes.push(`${label}: wanted ${want}, saw: ${line}`); }
+    else notes.push(`saw: ${line.slice(0, 150)}`);
+    if (c.errors.length) ok = false;
+    await c.close();
+  }
+  return { ok, notes };
+}, true);
+
+// ---- cutscenes (game/scripts/cutscene.gd, docs/CONTENT_DATA.md "Cutscenes")
+
+// One client plays the prologue's two stills (fetched from art/ at the site root) and a boss card under --cutscene=, and
+// each must end on its own and let its pictures go: no cutscene picture cached after, the texture memory back within
+// 1.5 MB of where it was after the sequence, and within 4 MB after a card (the last card's letters stay in the text
+// server until another card or cutscene draws; measured 1.4-3.7 MB, never adding up), and a second play of the same card
+// adds no more than 0.5 MB. A second client is a bot's guardian duel with --cutscene=card: the card shows, ends, and the
+// duel still runs to a result. CUT_SHOTS=DIR saves screenshots of both (two stills with captions, a card), at 1280x720.
+scenario('cutscene', 'a cutscene sequence and a boss card play under the bot, end by themselves and release their pictures; a guardian duel with its card runs to a result', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  const shots = process.env.CUT_SHOTS;
+  const view = shots ? { width: 1280, height: 720, dpr: 1 } : null;
+  const relay = await ctx.newRelay();
+  const a = await ctx.client('cut', view);
+  if (shots) a.look = 'cel';
+  a.stopRe = /^CUTSCENE done /;
+  await a.start(ctx.base, ['--cutscene=wake,card:regent,card:regent'], [relay.url]);
+  const snap = async (c, re, wait, name) => {
+    if (!shots) return;
+    if (await waitUntil([c], () => c.find(re), 120) !== 'ok') return;
+    await sleep(wait);
+    await c.page.screenshot({ path: path.join(shots, name) }).catch(() => {});
+  };
+  await snap(a, /^CUTSCENE shot id=wake n=0 /, 4500, 'cut-wake-1.png');
+  await snap(a, /^CUTSCENE shot id=wake n=1 /, 2500, 'cut-wake-2.png');
+  await snap(a, /^CUTSCENE card id=regent/, 900, 'card-regent.png');
+  const r = await waitUntil([a], () => a.find(/^CUTSCENE done /), 180);
+  notes.push(...errorNotes([a]));
+  if (r !== 'ok' || a.errors.length) { ok = false; notes.push(`cut: no CUTSCENE done line (${r})`); }
+  for (const re of [/^CUTSCENE start id=wake shots=2 /, /^CUTSCENE shot id=wake n=0 image=cut_wake_1 size=1280x717/,
+    /^CUTSCENE shot id=wake n=1 image=cut_wake_2 size=1280x717/, /^CUTSCENE end id=wake skipped=false/,
+    /^CUTSCENE card id=regent slash=true portrait=true/, /^CUTSCENE end id=card:regent skipped=false/, /^CUTSCENE done cached=0$/]) {
+    if (!a.find(re)) { ok = false; notes.push(`cut: no line matching ${re}`); }
+  }
+  const rel = a.lines.filter((x) => /^CUTSCENE released /.test(x));
+  rel.forEach((l, i) => {
+    const kv = Object.fromEntries(l.split(' ').slice(2).map((p) => p.split('=')));
+    const grew = (Number(kv.tex_after) - Number(kv.tex_before)) / 1048576;
+    const limit = i === 0 ? 1.5 : (i === 1 ? 4.0 : 0.5);
+    const good = grew <= limit && Number(kv.cut_cached) === 0;
+    if (!good) ok = false;
+    notes.push(`${good ? 'ok ' : 'BAD'} ${kv.id}: textures ${(Number(kv.tex_before) / 1048576).toFixed(1)} MB before, ${(Number(kv.tex_peak) / 1048576).toFixed(1)} at peak, ${(Number(kv.tex_after) / 1048576).toFixed(1)} after (limit +${limit}); ${kv.cut_cached} pictures cached`);
+  });
+  if (rel.length !== 3) { ok = false; notes.push(`cut: wanted three CUTSCENE released lines, saw ${rel.length}`); }
+  await a.close();
+  const b = await ctx.client('card-duel', view);
+  if (shots) b.look = 'cel';
+  b.stopRe = /^RESULT /;
+  await b.start(ctx.base, ['--autoplay=x', '--kind=guardian', '--floor=1', '--cutscene=card'], [relay.url]);
+  await snap(b, /^CUTSCENE card id=cinder_warden/, 1200, 'card-duel-warden.png');
+  const r2 = await waitUntil([b], () => b.find(/^RESULT /), 180);
+  notes.push(...errorNotes([b]));
+  for (const re of [/^CUTSCENE card id=cinder_warden slash=true portrait=true/, /^CUTSCENE end id=card:cinder_warden /, /^RESULT /]) {
+    if (!b.find(re)) { ok = false; notes.push(`card-duel: no line matching ${re} (${r2})`); }
+  }
+  if (b.errors.length) ok = false;
+  notes.push(...b.lines.filter((l) => /^(CUTSCENE (card|end)|RESULT)/.test(l)).map((l) => `saw: ${l.slice(0, 150)}`));
+  await b.close();
+  return { ok, notes };
+});
+
+// ---------------------------------------------------------------- main
+
+// One scenario's own context: its own clients and relays, closed when it ends.
+function makeContext(base) {
+  const relays = [];
+  const clients = [];
+  const ctx = {
+    base,
+    newRelay: async () => { const r = await startRelay(); relays.push(r); return r; },
+    client: async (label, view) => { const c = new Client(label, view); clients.push(c); return c; },
+  };
+  const cleanup = async () => {
+    for (const c of clients.splice(0)) await c.close();
+    for (const r of relays.splice(0)) await r.close().catch(() => {});
+  };
+  return { ctx, cleanup };
+}
+
+async function main() {
+  await loadRelayPackages();
+  const page = await startStatic();
+  const live = new Set();
+  process.on('SIGINT', async () => {
+    for (const cleanup of live) await cleanup();
+    process.exit(130);
+  });
+  let failed = 0;
+  try {
+    if (opts.probe !== null) {
+      opts.verbose = true;
+      const { ctx, cleanup } = makeContext(page.url);
+      live.add(cleanup);
+      const relay = await ctx.newRelay();
+      const c = await ctx.client('probe');
+      await c.start(page.url, opts.probe.split(/\s+/).filter(Boolean), [relay.url]);
+      const end = Date.now() + opts.timeout * 1000;
+      for (let n = 0; Date.now() < end; n++) {
+        await sleep(Number(process.env.PROBE_SHOT_MS) || 20000);  // PROBE_SHOT_MS: picture interval
+        if (opts.shots) await c.page.screenshot({ path: path.join(opts.shots, `probe-${String(n).padStart(2, '0')}.png`) }).catch(() => {});
+      }
+      console.log('relay counts', relay.counts, 'errors', c.errors);
+      await cleanup();
+      return;
+    }
+    const unknown = names.filter((n) => !scenarios.some((s) => s.name.startsWith(n)));
+    if (unknown.length) { console.error(`no scenario matches ${unknown.join(', ')}; try --list`); failed = 2; return; }
+    let chosen = names.length ? scenarios.filter((s) => names.some((n) => s.name.startsWith(n))) : scenarios;
+    if (opts.quick) {
+      // The quick tier (owner, 9 Dec 2026): every PR runs it; the whole run is for a release to main. Download sizes
+      // only in `budget` (memory and draw calls are measured in the full run, or ask for `budget` by name).
+      chosen = scenarios.filter((s) => QUICK.includes(s.name) || names.some((n) => s.name.startsWith(n)));
+      if (!names.some((n) => 'budget'.startsWith(n))) process.env.BUDGET_ONLY = process.env.BUDGET_ONLY || 'download';
+    }
+    // With several jobs, start the slow ones first so they overlap the quick ones.
+    if (opts.jobs > 1) chosen = [...chosen.filter((s) => s.slow), ...chosen.filter((s) => !s.slow)];
+    const t0 = Date.now();
+    const results = [];
+    let next = 0;
+    const worker = async () => {
+      while (next < chosen.length) {
+        const s = chosen[next++];
+        const t = Date.now();
+        const { ctx, cleanup } = makeContext(page.url);
+        live.add(cleanup);
+        let res;
+        try { res = await s.run(ctx); } catch (e) { res = { ok: false, notes: [`harness error: ${e.stack || e}`] }; }
+        await cleanup();
+        live.delete(cleanup);
+        const secs = ((Date.now() - t) / 1000).toFixed(0);
+        // Printed as each one finishes, so the output is whole lines per scenario.
+        console.log([`${res.skipped ? 'SKIP' : res.ok ? 'PASS' : 'FAIL'}  ${s.name.padEnd(11)} ${secs.padStart(4)}s  ${s.describe}`, ...res.notes.map((n) => `        ${n}`)].join('\n'));
+        results.push(res);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(opts.jobs, chosen.length) }, worker));
+    failed = results.filter((r) => !r.ok).length;
+    const skipped = results.filter((r) => r.ok && r.skipped).length;
+    console.log(`${failed ? 'FAILED' : 'ok'}: ${chosen.length - failed - skipped}/${chosen.length} passed${skipped ? `, ${skipped} skipped` : ''} in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+  } finally {
+    page.close();
+  }
+  process.exitCode = failed ? 1 : 0;
+}
+
+if (require.main === module) {
+  if (opts.list) { for (const s of scenarios) console.log(`${s.name.padEnd(11)} ${s.describe}`); process.exit(0); }
+  main().then(() => process.exit(process.exitCode || 0), (e) => { console.error(e); process.exit(1); });
+}

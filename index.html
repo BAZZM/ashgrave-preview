@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<title>BONSAI BADMEN 44</title>
+		<script>
+// Crash breadcrumbs, page half (the game half is game/scripts/perf.gd). This is the only place that reads and
+// classifies the previous run's crumb; it then starts this run's before the engine loads, so a death while the
+// engine downloads or compiles is reported too. Never throws: the page must load whatever happens here.
+(function(){try{
+var K='ashgrave_crumb',D=document,run=Math.random().toString(36).slice(2,10),t0=Date.now(),ls=null,p=null,mem=null,shared=false,cur;
+function vis(){return D.visibilityState!=='hidden';}
+try{ls=localStorage;p=JSON.parse(ls.getItem(K)||'null');}catch(e){}
+function save(){try{ls.setItem(K,JSON.stringify(cur));}catch(e){}}
+try{var P=WebAssembly.Memory.prototype,og=P.grow,d=Object.getOwnPropertyDescriptor(P,'buffer');
+P.grow=function(){mem=this;return og.apply(this,arguments);};
+if(d&&d.get){Object.defineProperty(P,'buffer',{configurable:true,get:function(){mem=this;return d.get.call(this);}});}}catch(e){}
+function heap(){try{if(mem){return mem.buffer.byteLength;}}catch(e){}return -1;}
+// Canvas resolution: at most 2 device pixels per CSS pixel. The engine sizes its canvas and full-size render
+// buffers by devicePixelRatio; at 3 (iPhones) that is 2.25x the pixels of 2 for no visible gain (the 3D view is
+// scaled to about 640 rows either way). __ag.dpr() keeps the real ratio for the crumbs.
+// In safe quality the cap is lower (SAFE_DPR_CAP). It is read here, before the engine starts, from ?quality= or from the
+// small key 'ashgrave_quality' that the game writes whenever the level changes, so it applies from the first frame; a change
+// of level made in the game takes effect at the next launch.
+// The tier (docs/PERF_BUDGET.md, "Two tiers"): with no choice made yet, a touch-first device or one that reports 4 GB of
+// memory or less starts on the phone tier (Safe); run.gd _handheld() makes the same test. __ag.tier is read by the
+// engine start below (only Full fetches the desktop add-on) and by the game.
+var DPR_CAP=2,SAFE_DPR_CAP=1.5,dpd=null,TIER='full';try{var ql=new URLSearchParams(location.search).get('quality')||(ls&&ls.getItem('ashgrave_quality'))||'';if(ql==='safe'||(!ql&&(matchMedia('(pointer:coarse)').matches||(navigator.deviceMemory>0&&navigator.deviceMemory<=4)))){DPR_CAP=SAFE_DPR_CAP;TIER='safe';}}catch(e){}
+try{dpd=Object.getOwnPropertyDescriptor(window,'devicePixelRatio')||Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window),'devicePixelRatio');
+if(dpd&&dpd.get){Object.defineProperty(window,'devicePixelRatio',{configurable:true,get:function(){return Math.min(dpd.get.call(window)||1,DPR_CAP);}});}}catch(e){}
+function rdpr(){try{return dpd&&dpd.get?dpd.get.call(window):(window.devicePixelRatio||1);}catch(e){return 1;}}
+cur={phase:'boot',live:vis(),ts:t0,run:run};if(!cur.live){cur.hid_at=t0;}save();
+function hide(final){var t=Date.now();
+if(cur.live&&t-cur.ts>(cur.phase==='boot'?60000:15000)){cur.stalled=true;}
+else{cur.live=false;cur.hid_at=cur.hid_at||t;if(final){cur.left=true;}}
+save();}
+function show(){if(cur.stalled){return;}cur.live=true;cur.ts=Date.now();delete cur.hid_at;delete cur.left;save();}
+function flip(){if(vis()){show();}else{hide(false);}}
+addEventListener('pagehide',function(){hide(true);});
+addEventListener('pageshow',flip);
+D.addEventListener('visibilitychange',flip);
+function other(){shared=true;cur.shared=true;save();}
+try{var bc=new BroadcastChannel('ashgrave_tabs');
+bc.onmessage=function(e){if(vis()){other();if(e.data==='ping'){bc.postMessage('pong');}}};bc.postMessage('ping');}catch(e){}
+setInterval(function(){if(cur.phase==='boot'){cur.heap=heap();cur.ts=Date.now();save();}},4000);
+window.__ag={
+w:function(s){try{var o=JSON.parse(s),t=Date.now(),q=null;
+try{q=JSON.parse(ls.getItem(K));}catch(e){}
+if(q&&q.run!==run&&q.live===true&&t-q.ts<10000){shared=true;}
+o.run=run;o.live=cur.live;o.ts=t;o.heap=heap();if(shared){o.shared=true;}
+if(cur.hid_at){o.hid_at=cur.hid_at;}if(cur.left){o.left=true;}
+cur=o;save();}catch(e){}},
+heap:heap,dpr:rdpr,tier:TIER,
+rep:function(){if(!p||typeof p!=='object'){return '';}var k='';
+if(p.live===true){k=(p.shared||shared)?'shared':p.stalled?'stalled':'died';}else if(p.hid_at&&!p.left){k='hidden';}
+return k?JSON.stringify({kind:k,c:p,age:Math.round((t0-(p.ts||t0))/1000),hid:Math.round((t0-(p.hid_at||t0))/1000)}):'';},
+pack:function(){try{var r=performance.getEntriesByType('resource');for(var i=0;i<r.length;i++){var m=/game_[0-9a-f]+/.exec(r[i].name);if(m){return m[0];}}}catch(e){}return '';}};
+}catch(e){}})();
+</script>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #242424;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+/* The loading logo over the splash (ui_logo; tools/build.py sets its src, or hides it, from what is in loading/). */
+#status-logo {
+	position: absolute;
+	top: 5%;
+	left: 50%;
+	transform: translateX(-50%);
+	width: min(60vw, 640px);
+}
+
+#status-logo[hidden] {
+	display: none;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		
+	<meta http-equiv="Cache-Control" content="no-cache">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="BONSAI BADMEN 44">
+<meta name="theme-color" content="#000000">
+<link rel="apple-touch-icon" href="index.png">
+</head>
+	<body>
+<div id="rotate">Turn your phone sideways to play</div>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="loading/ui_splash.webp" alt="">
+			<img id="status-logo" alt="" hidden>
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script>
+// The engine binary is shipped in pieces; stitch them back together on load.
+(function(){
+  var realFetch = window.fetch.bind(window);
+  var PARTS = ["e452-part0.wasm", "e452-part1.wasm", "e452-part2.wasm"];
+  window.fetch = function(input, init){
+    var url = (typeof input === "string") ? input : (input && input.url) || "";
+    var name = url.split("?")[0].split("/").pop();
+    if (name === "engine452.wasm") {
+      return Promise.all(PARTS.map(function(p){ return realFetch(p).then(function(r){
+        if(!r.ok) throw new Error("Failed to load "+p); return r.arrayBuffer(); }); }))
+        .then(function(bufs){ return new Response(new Blob(bufs,{type:"application/wasm"}),
+          {status:200, headers:{"Content-Type":"application/wasm"}}); });
+    }
+    if (name === "engine452.pck") return realFetch("game_c6e66885d5.wasm", {cache: "no-cache"});
+    return realFetch(input, init);
+  };
+  // Stop the page itself from scrolling, zooming or selecting during play.
+  ["gesturestart","gesturechange","contextmenu"].forEach(function(e){
+    document.addEventListener(e, function(ev){ ev.preventDefault(); }, {passive:false}); });
+  ["touchstart","touchmove","touchend"].forEach(function(e){
+    document.addEventListener(e, function(ev){ if (ev.cancelable) ev.preventDefault(); }, {passive:false}); });
+  window.addEventListener("scroll", function(){ window.scrollTo(0,0); });
+})();
+</script>
+<style>
+#rotate{display:none;position:fixed;inset:0;z-index:10;background:#000;color:#eec;font:600 20px sans-serif;align-items:center;justify-content:center;text-align:center;padding:24px}
+@media (orientation:portrait) and (pointer:coarse){#rotate{display:flex}}
+html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;background:#000}
+</style>
+<script src="engine452.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"engine452","experimentalVK":false,"fileSizes":{"engine452.pck":3318430,"engine452.wasm":38047590},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+	// The engine needs WebAssembly SIMD (Safari 16.4 / iOS 16.4 or newer); say so plainly instead of a compile error.
+	try {
+		if (!WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]))) {
+			missing.push('WebAssembly SIMD: update to iOS 16.4 / Safari 16.4 or newer, or a current Chrome or Firefox');
+		}
+	} catch (e) { /* no WebAssembly at all: getMissingFeatures already lists it */ }
+	// A phone can drop the graphics context while the tab is in the background. Instead of the engine's
+	// "WebGL context lost" alert, reload once the page is visible again (the game saves every few seconds).
+	(function () {
+		const nativeAlert = window.alert.bind(window);
+		window.alert = function (msg) {
+			if (String(msg).indexOf('WebGL context lost') === -1) { nativeAlert(msg); return; }
+			let last = 0;
+			try { last = Number(sessionStorage.getItem('ag_ctx_reload') || 0); } catch (e) { /* ignore */ }
+			if (Date.now() - last < 60000) { nativeAlert(msg); return; } // a second loss within a minute: no reload loop
+			const go = function () { try { sessionStorage.setItem('ag_ctx_reload', String(Date.now())); } catch (e) { /* ignore */ } location.reload(); };
+			if (document.visibilityState === 'visible') { go(); } else { document.addEventListener('visibilitychange', function v() { if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', v); go(); } }); }
+		};
+	}());
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		// The desktop add-on (tools/build.py; docs/PERF_BUDGET.md, "Two tiers"): the ground, water, tree and rig grain
+		// textures. Only a look that is not the ink-and-cel one samples them (the default look draws flat), so it is fetched
+		// beside the game pack only on the Full tier AND in such a look (?look=a, ?look=classic...; a --look= game argument
+		// wins over the URL, as in mats.gd cel()). It is handed to the engine as desk.pck, which the game mounts
+		// (quality.gd). The engine waits for it before it starts; if it fails the game runs without it (flat, as Safe).
+		// DESK_ALL (tools/build.py): the add-on also holds game/desk/ assets, which any look may use: fetch it on Full always.
+		var DESK="desk_1f05d74548.wasm",DESK_SIZE=3190962,DESK_ALL=0;
+		var lookWant = '';
+		try {
+			var ga = GODOT_CONFIG.args || [], user = ga.indexOf('--') >= 0 ? ga.slice(ga.indexOf('--') + 1) : ga;
+			for (var gi = 0; gi < user.length; gi++) { if (String(user[gi]).indexOf('--look=') === 0) { lookWant = String(user[gi]).slice(7); } }
+			if (!lookWant) { lookWant = new URLSearchParams(location.search).get('look') || ''; }
+		} catch (e) {}
+		if (DESK && window.__ag && window.__ag.tier === 'full' && (DESK_ALL || (lookWant !== '' && lookWant !== 'cel'))) {
+			try { engine.config.fileSizes[DESK] = DESK_SIZE; } catch (e) {}
+			var deskP = engine.preloadFile(DESK, 'desk.pck').catch(function (e) { console.warn('desktop add-on not loaded', e); });
+			var start0 = engine.start;
+			engine.start = function () { var a = arguments, me = this; return deskP.then(function () { return start0.apply(me, a); }); };
+		}
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+

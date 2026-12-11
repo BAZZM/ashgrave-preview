@@ -1,0 +1,17 @@
+script,kind,name,line,mentions_anywhere,mentions_outside_tooling,mentions_in_own_script
+run.gd,const,BOONS,10,0,0,0
+overworld_hero.gd,func,sprinting,166,1,0,0
+rig_visual.gd,func,debug_key,890,2,0,0
+rig_visual.gd,func,debug_state,894,4,0,0
+rig_visual.gd,func,debug_bone,900,12,0,0
+rig_visual.gd,func,debug_tip,906,2,0,0
+rig_visual.gd,func,debug_plain,920,1,0,0
+rig_visual.gd,func,debug_sync_attachments,934,2,0,0
+rig_visual.gd,func,debug_pose,941,3,0,0
+tex_kit.gd,const,D_HERO,87,1,0,0
+tex_kit.gd,const,D_ENEMY,88,1,0,0
+world_hud.gd,func,rows_for,962,1,0,0
+world_hud.gd,func,text_width,966,4,0,0
+world_hud.gd,func,choice_center,970,1,0,0
+world_hud.gd,func,journal_check,1087,2,0,0
+world_hud.gd,func,journal_pages,1096,1,0,0
