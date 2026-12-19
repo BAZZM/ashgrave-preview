@@ -69,6 +69,8 @@ var sparks2: CPUParticles3D
 var player_max_hp := 100.0
 ## The chance a blow that lands glances off the armour (Rules.glance_chance), set at the start of the fight.
 var glance := 0.0
+## Levels the foe stands above the hero past the free ones (Tune.GAP): 0 when matched, in the tutorial and in PvP.
+var gap := 0.0
 var shield_max := 60.0
 var slash_damage := 7.0
 var parry_window := 0.3
@@ -77,6 +79,11 @@ var parry_window := 0.3
 var perfect_parry := PERFECT_PARRY
 ## After a perfect parry: the letter of the counter swipe the ink arrow shows ("" when none).
 var riposte := ""
+## The last parry or counter swipe, graded for the HUD's ghost stroke (duel_read.gd `grade`); empty when none.
+## kind: "swipe" (at a blow winding up), "dodge" (a thrust: no parry), "feint", "none" (hit with no swipe), "late"
+## (the swipe came after the blow), "riposte". need: the swipe that was wanted. v: the swipe made (unit, screen).
+## left, win, perf: seconds to the blow at the swipe, and the windows then. hit: it parried. ms: when.
+var grade := {}
 ## Blade lock: the balance (0 to 1) while the blades are bound, -1 when they are not (Tune.READ lock_*).
 var lock := -1.0
 ## The clash's lowest point (a close win is slow motion) and the time to its next spark.
@@ -259,6 +266,8 @@ func _ready() -> void:
 				Run.no_save = true
 				Run.data = Run.defaults()
 				Run.data.tutorial_done = true
+				if Run.test_start != "":
+					Run.test_seed()  # a duel bot on a test start (--start=act2): that hero, unsaved
 		elif a.begins_with("--kind="):
 			Run.encounter = {"id": "test", "kind": a.trim_prefix("--kind=")}
 			Run.data.in_tower = true
@@ -413,6 +422,7 @@ func _ready() -> void:
 	dodge_charges = dodge_max
 	player_home = player.position
 	tutorial = not Run.data.tutorial_done and others.is_empty() and pvp.is_empty()
+	gap = Rules.gap(foe_level(), float(Run.combat_level())) if pvp.is_empty() and not tutorial else 0.0
 	if tutorial:
 		_tutorial_queue = [AttackDef.Dir.LEFT, AttackDef.Dir.RIGHT, AttackDef.Dir.OVER, AttackDef.Dir.THRUST]
 
@@ -781,6 +791,9 @@ func _hurt(dmg: float, dir: int) -> void:
 		if fx.cel:
 			DuelFx.Fx.ward(self, fx.cel_feet(player), false)
 		return
+	if gap > 0.0:
+		dmg *= 1.0 + float(Tune.GAP.dmg) * gap
+		teach("gap", "THIS FOE IS ABOVE YOUR LEVEL: IT HITS HARDER AND ITS GUARD HOLDS LONGER.")
 	if glance > 0.0 and randf() < glance:
 		dmg *= float(Tune.ARMOUR.glance_cut)
 		stats["glances"] = int(stats.get("glances", 0)) + 1
@@ -791,7 +804,7 @@ func _hurt(dmg: float, dir: int) -> void:
 	tlog("hurt %.2f hp=%.2f" % [dmg, p_hp])
 	hit_combo = 0
 	stats.hits_taken += 1
-	if _bot != "": print("HURT dir=%d slam=%s p_state=%d dodge_elapsed=%.2f e_speed=%.2f frame_ms=%d" % [dir, cur_attack.slam if cur_attack != null else "?", p_state, dodge_elapsed, e_speed, int(get_process_delta_time() * 1000)])
+	if _bot != "": print("HURT dir=%d slam=%s p_state=%d dodge_elapsed=%.2f e_speed=%.2f frame_ms=%d dmg=%.0f gap=%.1f" % [dir, cur_attack.slam if cur_attack != null else "?", p_state, dodge_elapsed, e_speed, int(get_process_delta_time() * 1000), dmg, gap])
 	stats.dmg_taken += dmg
 	_add_surge(6.0)
 	if dmg >= player_max_hp * float(Tune.B1.hurt_big_frac):
@@ -879,6 +892,18 @@ func _element_mult() -> float:
 	return Rules.element_mult(element, def.weak, def.resist)
 
 
+func _grade(kind: String, v: Vector2, need: String, hit := false) -> void:
+	grade = {"kind": kind, "v": v.normalized(), "need": need, "hit": hit, "perfect": false, "left": e_timer,
+		"win": window() if cur_attack != null else 0.0, "perf": perfect_window() if cur_attack != null else 0.0, "ms": Time.get_ticks_msec()}
+
+
+## The swipe that parries the blow winding up ("" for a thrust, which is dodged).
+func parry_need() -> String:
+	if shot() != "":
+		return "U"
+	return "" if cur_attack == null or cur_attack.dir == AttackDef.Dir.THRUST else "LRU"[cur_attack.dir]
+
+
 static func swipe_letter(v: Vector2) -> String:
 	if absf(v.x) >= absf(v.y):
 		return "L" if v.x < 0.0 else "R"
@@ -915,14 +940,24 @@ func input_swipe(v: Vector2) -> void:
 				riposte = ""
 				_slash_hit(v, letter, anim_dir, "RIPOSTE")
 			else:
+				if riposte != "":
+					_grade("riposte", v, riposte)
 				riposte = ""
 				_slash_hit(v, letter, anim_dir)
 		EState.WINDUP:
 			if (cur_attack.dir != AttackDef.Dir.THRUST or shot() != "") and e_timer <= window() and _feint_hold <= 0.0 and _parry_matches(letter):
+				_grade("swipe", v, letter, true)
 				_parry(-1 if letter == "L" else 1)
 			else:
+				var need := parry_need()
+				_grade("dodge" if need == "" else ("feint" if _feint_hold > 0.0 else "swipe"), v, need)
 				_whiff(anim_dir)
 		EState.IDLE, EState.RECOVER:
+			if grade.get("kind", "") == "none" and Time.get_ticks_msec() - int(grade.ms) < 450:
+				# Just hit, and the swipe comes now: it was late by this much.
+				grade.late = (Time.get_ticks_msec() - int(grade.ms)) * 0.001
+				grade.kind = "late"
+				grade.v = v.normalized()
 			p_state = PState.SWING
 			p_timer = 0.28
 			player.play(&"slash", anim_dir, float(_wf().swing) + 0.02)
@@ -983,6 +1018,7 @@ func _whiff(anim_dir: int) -> void:
 func _parry(side: int) -> void:
 	var perfect := (Tick.is_perfect(Tick.left_ticks(e_timer)) if Tick.on else e_timer <= perfect_window()) and not _tutorial_slowed
 	tlog("parry%s left=%d" % [" perfect" if perfect else "", roundi(e_timer / Tick.TICK)])
+	grade.perfect = perfect
 	stats.parries += 1
 	p_state = PState.SWING
 	p_timer = 0.1
@@ -1021,6 +1057,7 @@ func _parry(side: int) -> void:
 			hud.float_text(str(int(round(sd))), enemy.get_clash_point() + Vector3(0, 0.5, 0), Items.ELEMENT_COLORS.storm, true)
 			_side_hit(sd)
 	var gain := def.break_per_parry * float(Tune.B1.gain_perfect if perfect else Tune.B1.gain_parry)
+	gain *= 1.0 - float(Tune.GAP.posture) * gap
 	if cur_attack.heavy and shooter == "" and can_lock() and not tutorial and not posture.e_gain(gain * 0.5):
 		_lock_start(perfect)
 	elif not posture.e_gain(gain):
@@ -1584,6 +1621,7 @@ func _end(outcome: String) -> void:
 			print("RESULT %s %s time=%.1f parries=%d perfect=%d dodges=%d best_combo=%d hits_taken=%d hp=%.0f gold=%d execs=%d foes=%d" % [
 				outcome, def.display_name, stats.time, stats.parries,
 				stats.perfect, stats.dodges, stats.best_combo, stats.hits_taken, p_hp, int(reward.get("gold", 0)), stats.execs, slain.size()])
+			print("DUELEND %s hp=%.0f max=%.0f foe_hp=%.0f foe_max=%.0f time=%.1f" % [outcome, p_hp, player_max_hp, e_hp, def.max_hp, stats.time])
 			print("GLANCES %d chance=%.2f" % [int(stats.get("glances", 0)), glance])
 			if _bot == "tour" or host != null:
 				proceed("")

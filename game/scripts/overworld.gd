@@ -84,6 +84,8 @@ var jam: RefCounted
 var war: RefCounted
 static var war_next := false
 static var war_left := false
+## The ember trail along the main story (overworld_guide.gd): made when the land begins, never in War mode.
+var guide: RefCounted
 
 
 func _ready() -> void:
@@ -132,6 +134,8 @@ func _ready() -> void:
 				Run.data.skills_seeded = true
 				Run.data.tutorial_done = true
 				Run.title_seen = true
+				if Run.test_start != "":
+					Run.test_seed()  # a bot on a test start (--start=act2) plays that save, unsaved
 				if _bot.begins_with("pvp"):
 					Run.data.gold = 500
 				if _bot == "tour":
@@ -167,7 +171,7 @@ func _ready() -> void:
 			for id in a.trim_prefix("--equip=").split(","):
 				Run.data.inventory.append(id)
 				Run.equip(id)
-	if direct_duel or _shot_when in ["windup", "open", "result", "tutorial"]:
+	if direct_duel or _shot_when in ["windup", "open", "result", "tutorial"] or _shot_when.begins_with("grade"):
 		get_tree().change_scene_to_file.call_deferred("res://scenes/duel.tscn")
 		return
 	var tower_shot := _shot_when in ["world", "shop", "bag", "towermap"]
@@ -471,6 +475,8 @@ func begin() -> void:
 	Music.set_region(Land.biome(hero_pos.x, hero_pos.z))
 	if Run.data.quests.is_empty() and int(Run.data.bloodline) == 1:
 		Run.cutscene().call(&"event", "new_game")  # the prologue's waking, once, for a new save
+	if Run.test_start != "":
+		Run.captions.append("Test save: %s, combat %d. Your own save is untouched." % [Run.test_script().call(&"title", Run.test_start), Run.combat_level()])
 	if Run.total_level() <= Craft.SKILLS.size() + 2:
 		Run.captions.append("Ballusbag. The tower stands to the north. You will need to be far stronger before you climb it.")
 		Run.captions.append("Chop, mine, fish and forage out in the land. Forge and cook in the village. Every skill grows as you use it.")
@@ -542,6 +548,11 @@ func _process(delta: float) -> void:
 			jam = null
 	if loot != null:
 		loot.tick(delta)
+	if guide == null:
+		guide = (load("res://scripts/overworld_guide.gd") as GDScript).new(self)
+	# Not during a duel: the trail's route search every half second cost the fight frames (bosses check, 19 Dec).
+	if duel == null:
+		guide.tick(delta)
 	var b := Land.biome(hero_pos.x, hero_pos.z)
 	if b != _biome:
 		if loot != null:

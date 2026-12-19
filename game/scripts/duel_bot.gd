@@ -3,10 +3,17 @@ extends Node
 const Tune := preload("res://scripts/combat_tune.gd")
 const Tick := preload("res://scripts/combat_tick.gd")
 
+const DIRS := {"L": Vector2.LEFT, "R": Vector2.RIGHT, "U": Vector2.UP}
+
 var d: Duel
 var _bot_decided := false
 var _heavy_set := false
 var _slam_set := false
+## `--botmiss=<0..1>` (tools/midgame.js): that share of the foe's wind-ups the bot ignores, parry or dodge, as a person misses some.
+var _miss := -1.0
+var _miss_in := false
+var _miss_last := 0.0
+var _miss_skip := false
 
 ## Golden Shots (tools/shots.js): `--golden=duel-mid` / `duel-hud` play a fixed fresh-save duel at a
 ## slowed pace (fine time steps on a slow machine), then stop time at the same moment of the
@@ -171,7 +178,7 @@ func _take_shot_if_due() -> void:
 		return
 	if d._shot_path == "":
 		return
-	if d._shot_when in ["tell", "panel", "riposte"]:
+	if d._shot_when in ["tell", "panel", "riposte"] or d._shot_when.begins_with("grade"):
 		_read_shot()
 		return
 	var due := false
@@ -223,6 +230,27 @@ func _read_shot() -> void:
 	var w := d._shot_when
 	if "--calm" in OS.get_cmdline_user_args():
 		Run.data["calm"] = true
+	if w.begins_with("grade"):
+		# The ghost of the perfect swipe (duel_read.gd `grade`), pinned: grade-early (before the window), grade-good (in
+		# it, off line, short of perfect), grade-wrong (the wrong way) and grade-none (hit with no swipe).
+		var need := d.parry_need() if d.cur_attack != null else ""
+		if d.grade.has("ms") and (_bot_decided or d.grade.kind == "none") and w != "grade-none" or (w == "grade-none" and d.grade.get("kind", "") == "none"):
+			# Swipes wait for their tick (duel.gd `_late`): pin the grade once it is there.
+			d.grade.pin = true
+			_freeze_for_shot(w)
+		elif _bot_decided or w == "grade-none" or d.e_state != Duel.EState.WINDUP or need == "" or d.cur_attack.feint or d.p_state != Duel.PState.READY:
+			pass
+		elif w == "grade-early" and d.e_timer <= d.window() * 1.45 and d.e_timer > d.window():
+			_bot_decided = true
+			d.input_swipe((DIRS[need] as Vector2).rotated(-0.2) * 100.0)
+		elif w == "grade-good" and d.e_timer <= d.window() * 0.9:
+			_bot_decided = true
+			d.e_timer = maxf(d.e_timer, d.perfect_window() * 1.6)
+			d.input_swipe((DIRS[need] as Vector2).rotated(0.3) * 100.0)
+		elif w == "grade-wrong" and d.e_timer <= d.window() * 0.8:
+			_bot_decided = true
+			d.input_swipe(-(DIRS[need] as Vector2) * 100.0)
+		return
 	if d.e_state == Duel.EState.WINDUP and (d.cur_attack.dir != AttackDef.Dir.THRUST or d.shot() != "") and not d.cur_attack.feint:
 		if w == "tell" and d.e_timer <= d.window() * 0.92:
 			_freeze_for_shot(w)
@@ -310,6 +338,21 @@ func _tick_bot() -> void:
 		if float(o.tell) > 0.0 and float(o.tell) < _soon() + 0.001 and d.p_state == Duel.PState.READY:
 			d.input_dodge(1)
 			return
+	if _miss < 0.0:
+		_miss = 0.0
+		for arg in OS.get_cmdline_user_args():
+			if arg.begins_with("--botmiss="):
+				_miss = float(arg.trim_prefix("--botmiss="))
+	if _miss > 0.0:
+		if d.e_state == Duel.EState.WINDUP:
+			if not _miss_in or d.e_timer > _miss_last + 0.05:
+				_miss_skip = randf() < _miss
+			_miss_in = true
+			_miss_last = d.e_timer
+			if _miss_skip:
+				return
+		else:
+			_miss_in = false
 	match d.e_state:
 		Duel.EState.WINDUP:
 			var dd := d.cur_attack.dir
