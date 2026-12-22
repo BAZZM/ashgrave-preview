@@ -4,7 +4,7 @@ extends RefCounted
 const SAVE_PATH := "user://save.json"
 const FLOORS := 5
 
-const BUILD := 29
+const BUILD := 30
 
 ## Boons are bought with cinders (buy_boon; the BOONS screen of world_hud_skills.gd). An old save's still count.
 const BOONS := {
@@ -28,6 +28,7 @@ static var encounter := {}
 static var spawn: Variant = "entrance"
 static var captions: Array = []
 static var xp_log: Array = []
+static var appearance_rev := 0
 static var resumed := false
 
 
@@ -695,16 +696,23 @@ static func train(id: String, amount: int) -> bool:
 		return false
 	amount = int(round(amount * Craft.XP_RATE))
 	var before := skill(id)
+	var old_combat := combat_level() if id in Craft.COMBAT else 0
 	data.skills[id] = skill_xp(id) + amount
 	xp_log.append("+%d %s" % [amount, Craft.SKILLS[id].name])
 	var after := skill(id)
 	if after > before:
+		if old_combat and old_combat != combat_level():
+			appearance_rev += 1
+			var path = load("res://scripts/heir_lineage.gd")
+			var step: int = path.rank_for(combat_level())
+			if step > path.rank_for(old_combat):
+				captions.append("%s unlocked. Open Gear to see your lineage." % path.NAMES[step])
 		captions.append("%s is now level %d." % [Craft.SKILLS[id].name, after])
 		if id == "slaying":
 			captions.append("Kills pay %d%% more garlic and blade xp." % (after - 1))
-		var opened := Items.tier_opened(before, after) if id in ["blade", "guard"] else 0
+		var opened := Items.tier_opened(before, after, id) if id in ["blade", "guard"] else 0
 		if opened > 0:
-			captions.append("%s %d: tier %s %s. The smith has new steel." % [Craft.SKILLS[id].name, after, (Items.LADDER.names as Array)[opened - 1], "weapons can be wielded" if id == "blade" else "armour can be worn"])
+			captions.append("%s %d: tier %s %s." % [Craft.SKILLS[id].name, after, (Items.LADDER.names as Array)[opened - 1], "weapons can be wielded" if id == "blade" else "armour can be worn"])
 		Sfx.ui("level_up")
 		return true
 	return false
@@ -738,6 +746,19 @@ static func set_bonus(set_id: String) -> bool:
 ## on the ground for the hero to pick up) it is handed back as `ground` and not yet in the bag, else it is granted here.
 ## `drops` lists the names either way, for the result screen.
 static func on_win(bonus_gold: int, ground := false) -> Dictionary:
+	var path = load("res://scripts/heir_lineage.gd")
+	var before: int = path.trophies(data)
+	var result := _apply_win(bonus_gold, ground)
+	var earned: int = path.trophies(data) & ~before
+	if earned:
+		appearance_rev += 1
+		for i in path.TROPHIES.size():
+			if earned & (1 << i):
+				captions.append("Hollow Assassin  •  %s earned" % path.TROPHIES[i][0])
+	return result
+
+
+static func _apply_win(bonus_gold: int, ground: bool) -> Dictionary:
 	if encounter.get("kind", "") == "jamsheed":
 		return (load("res://scripts/jamsheed.gd") as GDScript).call(&"reward", bonus_gold)
 	var out := {"gold": 0, "cleared": false, "kind": "wild", "drops": [], "ground": []}

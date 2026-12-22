@@ -165,7 +165,10 @@ func _pick_combo() -> void:
 	if not d._tutorial_queue.is_empty():
 		var dd: int = d._tutorial_queue.pop_front()
 		d.combo = [AttackDef.make(dd, 1.5, 10.0)]
-		d.tutorial_hint = "dodge" if dd == AttackDef.Dir.THRUST else "parry"
+		match dd:
+			AttackDef.Dir.RIGHT: d.tutorial_hint = "block"
+			AttackDef.Dir.THRUST: d.tutorial_hint = "dodge"
+			_: d.tutorial_hint = "parry"
 		return
 	if d.tutorial:
 		d.tutorial = false
@@ -196,7 +199,7 @@ func _begin_attack() -> void:
 	if d.shot() != "":
 		d.teach("deflect", "A SHOT. PARRY LATE TO SEND IT BACK.")
 	elif d.cur_attack.heavy:
-		d.teach("heavy", "PURPLE IS A HEAVY BLOW. NO BLOCK: PARRY OR DODGE.")
+		d.teach("heavy", "HEAVY CUTS CRUSH GUARD. PARRY OR DODGE.")
 	d.e_timer = d.cur_attack.windup / (d.e_speed * (0.8 if d.chill > 0.0 else 1.0))
 	d.windup_total = d.e_timer
 	_feinted = false
@@ -212,7 +215,16 @@ func _begin_attack() -> void:
 			"cast": d.enemy.play(&"cast", 1, d.e_timer)
 			_: d.enemy.play(&"windup", d.cur_attack.dir, d.e_timer)
 	d.enemy.set_tell(d.tell_color(), d.e_timer * 0.6)
-	d.sfx.play("tell", -14.0, 0.02)
+	# Give the first tell a different pitch by threat, without another voice.
+	var pitch := 1.0
+	if d.fx.cel and d.pvp.is_empty():
+		if d.shot() != "":
+			pitch = 1.28
+		elif d.cur_attack.slam or d.cur_attack.dir == AttackDef.Dir.THRUST:
+			pitch = 0.70
+		elif d.cur_attack.heavy:
+			pitch = 0.84
+	d.sfx.play("tell", -14.0, 0.02, pitch)
 	d.tlog("atk dir=%d lands=%d" % [d.cur_attack.dir, d.tick + roundi(d.e_timer / Tick.TICK)])
 
 
@@ -234,6 +246,8 @@ func _open(duration: float, reason: String) -> void:
 	d.e_state = Duel.EState.OPEN
 	d.e_timer = duration
 	d.open_reason = reason
+	if reason == "winded" and d.pvp.is_empty() and d.fx.cel:
+		d.reward.open_span = maxf(duration, 0.01)
 	d.tlog("open %s %d" % [reason, roundi(d.e_timer / Tick.TICK)])
 	d.riposte = ""
 	if reason != "lock":
@@ -290,6 +304,8 @@ func _resolve_strike() -> void:
 				var rd := d.slash_damage * Rules.riposte_mult("duelist")
 				d.hud.float_text("RIPOSTE %d" % int(rd), d.enemy.get_clash_point(), Color(0.4, 0.9, 0.8), true)
 				d._side_hit(rd)
+		elif d.fx.cel and not a.slam:
+			d.hud.banner("DODGED", d.hud.STEEL, 0.6)
 		if a.slam:
 			d.hud.banner("SLAM DODGED", Color(1.0, 0.85, 0.6), 0.6)
 			if d._bot != "":
@@ -307,7 +323,7 @@ func _resolve_strike() -> void:
 		if a.heavy:
 			d.posture.p_block(a.damage)
 			d.hud.banner("GUARD CRUSHED", Color(0.8, 0.45, 1.0), 0.8)
-			d._hurt(a.damage, a.dir)
+			d._hurt(a.damage, a.dir, "crush")
 			d.posture.p_check_break()
 		elif d.block_fresh():
 			d._add_surge(8.0)
@@ -318,12 +334,30 @@ func _resolve_strike() -> void:
 			if d.shield <= 0.0:
 				d.blocking = false
 				d.posture.p_check_break(true)
-				d._hurt(a.damage * 0.6, a.dir)
+				d._hurt(a.damage * 0.6, a.dir, "guard")
 				d.posture.p_check_break()
+			elif d.fx.cel or d.tutorial:
+				d.hud.banner("BLOCKED", d.hud.STEEL, 0.6)
 		return
 	var need := d.parry_need()
-	if need != "" and Time.get_ticks_msec() - int(d.grade.get("ms", -9999)) > int(d.windup_total * 1000.0 / maxf(Engine.time_scale, 0.05)):
+	if d.fx.cel and d.p_state == Duel.PState.DODGE and not d.warded:
+		var miss := "DODGE LATER" if d.dodge_elapsed > Tick.q(Duel.DODGE_IFRAME) else ("DODGE RIGHT" if a.dir == AttackDef.Dir.LEFT else "DODGE LEFT")
+		d.hud.banner(miss, d.hud.STEEL, 0.6)
+	elif need != "" and Time.get_ticks_msec() - int(d.grade.get("ms", -9999)) > int(d.windup_total * 1000.0 / maxf(Engine.time_scale, 0.05)):
 		# Hit with no swipe at this blow: the ghost of the parry it wanted.
 		d._grade("none", Vector2.ZERO, need)
-	d._hurt(a.damage, a.dir)
+	var cause := ""
+	if shooter != "":
+		cause = "shot"
+	elif a.slam:
+		cause = "slam"
+	elif a.dir == AttackDef.Dir.THRUST:
+		cause = "thrust"
+	elif d.p_state == Duel.PState.DODGE and d.dodge_elapsed <= Tick.q(Duel.DODGE_IFRAME):
+		cause = "right" if a.dir == AttackDef.Dir.LEFT else "left"
+	elif a.feint:
+		cause = "feint"
+	elif a.heavy:
+		cause = "heavy"
+	d._hurt(a.damage, a.dir, cause)
 	d.pvp_net._pvp_report("hit")

@@ -34,6 +34,7 @@ const DuelEnemy := preload("res://scripts/duel_enemy.gd")
 const DuelStage := preload("res://scripts/duel_stage.gd")
 const DuelPvp := preload("res://scripts/duel_pvp.gd")
 const Cutscene := preload("res://scripts/cutscene.gd")
+const DuelFit := preload("res://scripts/duel_fit.gd")
 
 var fx: DuelFx
 var posture: DuelPosture
@@ -197,28 +198,41 @@ var cinematic := 1.0
 var _shake := 0.0
 var _cam_offset_x := 0.0
 var _look := TITLE_LOOK
-## How far the camera stands back for a tall foe (0 for an ordinary one; set_tall).
+## How tall the foe stands, feet to headgear (duel units), and how far the fight camera stands back so that all of it
+## shows under the name panel (0 for a foe of ordinary height). Both by fit_camera (duel_fit.gd).
+var foe_height := 0.0
 var cam_tall := 0.0
 
 
-## The fight camera's place and aim: CAM_POS and CAM_LOOK, moved back and up for a tall foe so its head clears the bar.
+## The fight camera's place and aim: CAM_POS and CAM_LOOK, moved back and up for a tall foe.
 func cam_home() -> Vector3:
-	return CAM_POS + Vector3(0.0, 0.35, 1.3) * cam_tall
+	return CAM_POS + DuelFit.BACK * cam_tall
 
 
 func cam_look() -> Vector3:
-	return CAM_LOOK + Vector3(0.0, 0.45, 0.0) * cam_tall
+	return CAM_LOOK + DuelFit.UP * cam_tall
 
 
-## A foe's figure says how tall it stands (mj_figure.gd: an outfit's `scale`, 1.2 for Jamsheed and the great guardians).
-func set_tall(k: float) -> void:
-	# A giant (foes.json `scale` over 1.6, the Unburied King) is scaled again on top of its outfit: further back still.
-	var t := clampf((k - 1.0) / 0.2, 0.0, 1.5) + maxf(0.0, (float(def.look.get("scale", 1.0)) if def != null else 1.0) - 1.6) * 2.0
-	if absf(t - cam_tall) < 0.05:
+## Measure the foe and solve the fight camera again: when the fight begins, when the foe's figure is dressed
+## (mj_figure.gd), when another foe is faced (duel_stage.gd) and when the window changes. `move` eases the camera there.
+func fit_camera(move := true) -> void:
+	if fx == null or cam == null or enemy == null:
 		return
-	cam_tall = t
-	if fx != null and cam != null and not fx._clamp_ground:
+	foe_height = DuelFit.height(enemy)
+	var k := DuelFit.home(self)
+	if _bot != "":
+		var h := get_viewport().get_visible_rect().size
+		var head := DuelFit.feet(self) + Vector3(0.0, foe_height, 0.0)
+		print("FIT foe=%s top_px=%d panel_px=%d cam_tall=%.3f height=%.2f view=%dx%d" % [enemy.get(&"_rig_kind"),
+			roundi(DuelFit.frac(CAM_POS + DuelFit.BACK * k, CAM_LOOK + DuelFit.UP * k, Look.fov(55.0, h), head) * h.y),
+			roundi(Hud.panel_bottom()), k, foe_height, int(h.x), int(h.y)])
+	if is_equal_approx(k, cam_tall):
+		return
+	cam_tall = k
+	if move and started and lock < 0.0 and not fx._clamp_ground:
 		fx._cam_to(cam_home(), cam_look(), 0.6)
+
+
 var _time_token := 0
 var _base_time := 1.0
 var _bot := ""
@@ -301,6 +315,8 @@ func _ready() -> void:
 			(load("res://scripts/quest3_bot.gd") as GDScript).call(&"run")
 		elif a.begins_with("--hold="):
 			_hold_for = a.trim_prefix("--hold=").split(",")
+		elif a.begins_with("--fit-tour="):
+			bots.fit_tour(a.trim_prefix("--fit-tour="))
 		elif a.begins_with("--golden="):
 			bots.golden_begin(a.trim_prefix("--golden="))
 		elif a.begins_with("--fxshow="):
@@ -436,6 +452,7 @@ func _ready() -> void:
 		cam.position = TITLE_CAM
 		cam.look_at(to_global(_look))
 	cam.make_current()
+	get_viewport().size_changed.connect(fit_camera)
 
 	sfx = Sfx.new()
 	sfx.ambience = host == null
@@ -487,10 +504,18 @@ func begin() -> void:
 	enemy.play(&"taunt")
 	sfx.play("break", -8.0, 0.0)
 	# A boss's title card (cutscene.gd) stands in for the name banner.
-	if not pvp.is_empty() or Cutscene.boss_card(self, def.display_name, Callable(), Cutscene.card_asked()) == null:
+	var card: Node
+	if pvp.is_empty():
+		if Look.cel():
+			load("res://scripts/duel_marks.gd").begin(_enc, reward)
+		card = Cutscene.boss_card(self, def.display_name, Callable(), Cutscene.card_asked(), reward.get("brief", []))
+	if card == null:
+		if reward.has("brief"):
+			reward.short_intro = true
 		hud.banner(def.display_name if pvp.is_empty() else "DUEL: " + def.display_name, Color(1.0, 0.8, 0.5), 2.0)
 	if posture.classic():
 		hud.caption("Classic duel: their game is older.")
+	fit_camera(false)
 	fx._cam_to(cam_home(), cam_look(), 1.6)
 	var tw := create_tween()
 	tw.tween_interval(1.5)
@@ -632,7 +657,7 @@ func _lock_start(perfect: bool) -> void:
 	sfx.layer("L3")
 	# A quarter of the way in, narrower: close enough to feel it, clear of a big foe's body.
 	var look := to_local(enemy.get_clash_point())
-	fx._cam_to(cam_home().lerp(look, 0.25), look, 0.25, 46.0)
+	fx._cam_near(cam_home().lerp(look, 0.25), look, 0.25, 46.0)
 
 
 func _lock_push() -> void:
@@ -782,7 +807,7 @@ func tell_color() -> Color:
 	return Color(1.0, 0.6, 0.15)
 
 
-func _hurt(dmg: float, dir: int) -> void:
+func _hurt(dmg: float, dir: int, cause := "") -> void:
 	if warded:
 		warded = false
 		hud.banner("WARDED", Color(0.6, 0.75, 1.0), 0.6)
@@ -804,6 +829,8 @@ func _hurt(dmg: float, dir: int) -> void:
 	tlog("hurt %.2f hp=%.2f" % [dmg, p_hp])
 	hit_combo = 0
 	stats.hits_taken += 1
+	if pvp.is_empty() and Look.cel():
+		reward.last_hit = cause
 	if _bot != "": print("HURT dir=%d slam=%s p_state=%d dodge_elapsed=%.2f e_speed=%.2f frame_ms=%d dmg=%.0f gap=%.1f" % [dir, cur_attack.slam if cur_attack != null else "?", p_state, dodge_elapsed, e_speed, int(get_process_delta_time() * 1000), dmg, gap])
 	stats.dmg_taken += dmg
 	_add_surge(6.0)
@@ -815,6 +842,8 @@ func _hurt(dmg: float, dir: int) -> void:
 		sfx.play("hurt")
 	hud.hurt_flash()
 	hud.enemy_streak(dir)
+	if fx.cel:
+		hud.float_text(str(-roundi(dmg)), player.get_clash_point() + Vector3(0, 0.86, 0), Color(1.0, 0.32, 0.32))
 	fx.cel_cut(player.get_clash_point(), [Vector2(1, 0.25), Vector2(-1, 0.25), Vector2(0.15, 1), Vector2(0.3, 0.3)][clampi(dir, 0, 3)], dmg >= player_max_hp * float(Tune.B1.hurt_big_frac), true)
 	player.flash(Color(1, 0.2, 0.15))
 	player.play(&"hit", [-1, 1].pick_random(), 0.15)
@@ -878,7 +907,7 @@ func teach(id: String, text: String) -> void:
 		return
 	seen[id] = true
 	teach_id = id
-	teach_text = text
+	teach_text = "PARRIES FILL POSTURE. FILL IT TO BREAK GUARD." if id == "posture" and fx.cel else text
 	teach_until = Time.get_ticks_msec() + 3500
 
 
@@ -1120,9 +1149,19 @@ func _slash_hit(v: Vector2, letter: String, anim_dir: int, named := "") -> void:
 	if p_hp < player_max_hp:
 		p_hp = minf(p_hp + Rules.heal("cut", w_trait), player_max_hp)
 	var side := -1 if letter == "L" else 1
-	enemy.play(&"hit", side, 0.12)
-	enemy.flash(Color(1.0, 0.9, 0.7))
-	fx.cut_landed(v, letter, bonus != "")
+	# Score immediately. Let the blade travel before the freeze, recoil,
+	# sparks and sound. Finishers already have their own time control.
+	if pvp.is_empty() and fx.cel and player.has_method(&"step_to_cut") and dmg < e_hp:
+		var contact := float(wf.swing) * 0.82
+		player.call(&"step_to_cut", enemy.global_position, contact, family)
+		var target := enemy
+		var follow := create_tween()
+		follow.tween_interval(contact)
+		follow.tween_callback(func():
+			if result == "" and is_instance_valid(target) and enemy == target and e_state not in [EState.FINISHER, EState.DEAD]:
+				_cut_impact(side, v, letter, bonus != ""))
+	else:
+		_cut_impact(side, v, letter, bonus != "")
 	var pos := enemy.get_clash_point() + Vector3(randf_range(-0.4, 0.4), 0.3, 0)
 	if bonus != "":
 		hud.banner(bonus, Color(1.0, 0.75, 0.3), 0.6)
@@ -1133,6 +1172,13 @@ func _slash_hit(v: Vector2, letter: String, anim_dir: int, named := "") -> void:
 	tlog("cut %s %.2f" % [letter, dmg])
 	_damage_enemy(dmg)
 	posture.e_gain(float(Tune.B1.gain_ender if bonus != "" else Tune.B1.gain_cut) * (float(Tune.TRAITS.sunder) if w_trait == "sunder" else 1.0))
+
+
+func _cut_impact(side: int, v: Vector2, letter: String, ender: bool) -> void:
+	if open_reason != "posture" and e_state != EState.WINDUP:
+		enemy.play(&"hit", side, 0.12)
+	enemy.flash(Color(1.0, 0.9, 0.7))
+	fx.cut_landed(v, letter, ender)
 
 
 ## The equipped weapon family's feel (Tune.WEAPON); PvP fights all take the longsword's numbers.
@@ -1244,7 +1290,7 @@ func input_super() -> void:
 	sfx.play("break", 2.0, 0.0)
 	hud.banner("EMBER SURGE", Color(1.0, 0.6, 0.2), 1.0)
 	_shake = 1.2
-	cam.fov = 47.0
+	fx._punch(47.0)
 	fx._burst(enemy.get_clash_point(), 28)
 	if fx.cel:
 		DuelFx.Fx.slash(self, enemy.get_clash_point(), Vector2(1, -0.4), true)
@@ -1303,7 +1349,7 @@ func input_spell() -> void:
 	sfx.play("break", -9.0, 0.1)
 	sfx.play({"ember_bolt": "spell_fire", "frost_bind": "spell_frost", "ward": "spell_ward"}.get(spell_id, "spell_hush"), -2.0, 0.04)
 	_shake = maxf(_shake, 0.8)
-	cam.fov = 50.0
+	fx._punch(50.0)
 	match spell_id:
 		"ember_bolt":
 			hud.banner("EMBER BOLT", Items.ELEMENT_COLORS.ember, 0.8)
@@ -1606,8 +1652,12 @@ func _end(outcome: String) -> void:
 	reward.gains = []
 	for sk in gains:
 		if gains[sk] > 0:
+			var before := Run.skill_xp(sk)
 			var up := Run.train(sk, gains[sk])
-			reward.gains.append([Craft.SKILLS[sk].name, gains[sk], Run.skill(sk), up])
+			# Use the credited XP, including the active rate. Never train twice.
+			reward.gains.append([Craft.SKILLS[sk].name, Run.skill_xp(sk) - before, Run.skill(sk), up, sk])
+	if reward.has("start_marks"):
+		load("res://scripts/duel_marks.gd").finish(reward)
 	Run.gain_mastery(int(stats.sword_dmg))
 	Run.xp_log.clear()
 	Run.save()

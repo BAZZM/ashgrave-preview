@@ -38,6 +38,7 @@ var theme: Dictionary
 var rects: Array = []
 var hero: FighterVisual
 var _hero_rev := 0
+var _appearance_rev := 0
 var hero_pos := Vector3.ZERO
 var hero_yaw := 0.0
 var cam: Camera3D
@@ -133,6 +134,7 @@ func _ready() -> void:
 	hero = FighterVisual.make_hero()
 	FighterVisual.add_hero(self, hero)
 	_hero_rev = Run.quality_rev
+	_appearance_rev = Run.appearance_rev
 	FighterVisual.debug_cycle(self)
 	if Run.spawn is Vector3:
 		hero_pos = _settle(Run.spawn)
@@ -536,6 +538,10 @@ func _walkable(p: Vector3) -> bool:
 ## The level changed: at Safe the figures let go of what Safe does not draw (FighterVisual.release_rig).
 func _hero_follow_quality() -> void:
 	_hero_rev = FighterVisual.follow_quality(_hero_rev)
+	if _appearance_rev != Run.appearance_rev and is_instance_valid(hero):
+		_appearance_rev = Run.appearance_rev
+		if not FighterVisual.is_placeholder(hero):
+			hero.configure(FighterVisual.hero_cfg())
 
 
 func _process(delta: float) -> void:
@@ -555,9 +561,9 @@ func _process(delta: float) -> void:
 	if not started or hud.screen != "" or _leaving:
 		hero.set_walk(0.0)
 
-		if hud.screen in ["bag", "shop"]:
-			hero.rotation.y = cam_yaw + PI + sin(_t * 0.9) * 0.6
 		_update_camera(delta)
+		if hud.screen in ["bag", "shop"]:
+			hud.show_gear(hero, cam, cam_yaw, _t)
 		return
 	var input := WorldHud.move_keys(stick)
 	var dir := Vector3.ZERO

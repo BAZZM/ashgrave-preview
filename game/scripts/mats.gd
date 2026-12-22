@@ -47,6 +47,7 @@ static func code(name: String) -> String:
 		"inkscreen": return INKSCREEN
 		"celground": return CELGROUND
 		"celink": return load("res://scripts/ground_ink.gd").CELINK  # desktop tier only: its source is not held on a phone
+		"verge": return load("res://scripts/overworld_dress.gd").VERGE
 		"mjcel": return MJCEL
 		"fxcard": return FXCARD
 		"fxdot": return FXDOT
@@ -1001,6 +1002,7 @@ shader_type spatial;
 render_mode cull_disabled, unshaded;
 uniform sampler2D tex : source_color, filter_linear_mipmap;
 uniform float blur = 1.0;
+uniform bool painted = false;
 uniform vec4 flash : source_color = vec4(0.0);
 uniform float glow = 0.0;
 uniform vec3 grade : source_color = vec3(1.0);
@@ -1012,7 +1014,7 @@ void fragment() {
 	// The colour sheet of a drawn figure (19 Dec): each surface keeps its own colour and has two flat tones of it, the
 	// lit one and a cool dark one, cut by one fixed key up and to the left of the view; what faces right away from the
 	// key goes to near black, the spot blacks of an inked page. Unshaded: the scene's light does not grey it.
-	vec3 c = textureLod(tex, UV, blur).rgb;
+	vec3 c = painted ? COLOR.rgb : textureLod(tex, UV, blur).rgb;
 	float l = dot(c, vec3(0.299, 0.587, 0.114));
 	vec3 lit = clamp(mix(vec3(l), c, 1.25), 0.0, 1.0);
 	vec3 shade = lit * mix(vec3(0.36, 0.40, 0.50), vec3(0.48, 0.51, 0.62), l);
@@ -1028,6 +1030,10 @@ void fragment() {
 		col = min(c * (1.0 + 0.35 * glow), vec3(1.0));
 	} else {
 		col *= grade;
+		// A thin warm counter-light on the shadow edge, inside the black line.
+		// Leave eyes, hair ink and level-coloured ember surfaces alone.
+		float edge = smoothstep(0.73, 0.83, n.x) * (1.0 - smoothstep(0.16, 0.29, abs(n.z)));
+		col = mix(col, vec3(0.98, 0.60, 0.32), edge * step(0.07, l) * 0.74);
 	}
 	ALBEDO = mix(col, flash.rgb, flash.a);
 }

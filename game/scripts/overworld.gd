@@ -12,13 +12,13 @@ const OverworldRemote := preload("res://scripts/overworld_remote.gd")
 const OverworldDuels := preload("res://scripts/overworld_duels.gd")
 const OverworldTravel := preload("res://scripts/overworld_travel.gd")
 
-const OverworldLoot := preload("res://scripts/overworld_loot.gd")
 
 var is_land := true
 var theme := {"name": "Ballusbag", "special": "open"}
 var tier := 0
 var hero: FighterVisual
 var _hero_rev := 0
+var _appearance_rev := 0
 var hero_pos := Vector3.ZERO
 var hero_yaw := 0.0
 var cam: Camera3D
@@ -73,8 +73,9 @@ var travel: OverworldTravel
 var build: RefCounted
 var booky: RefCounted
 var _booky_t := 0.0
-## Loot lying on the ground (overworld_loot.gd): made at the first drop, so a land without loot holds no node of it.
-var loot: OverworldLoot
+## Compile the pickup pool along with its first drop. An empty landscape
+## needs neither the scene nodes nor the code for dressing and pooling them.
+var loot: Variant
 ## The scene's effects (footsteps and the like, from mover).
 var sfx: Sfx
 ## Jamsheed (jamsheed.gd) while he is about, else null. Not a node: loaded on a region change's roll or by --jamsheed=now.
@@ -218,6 +219,7 @@ func _ready() -> void:
 	FighterVisual.add_hero(self, hero)
 	hero.position = hero_pos
 	_hero_rev = Run.quality_rev
+	_appearance_rev = Run.appearance_rev
 	FighterVisual.debug_cycle(self)
 	cam = Camera3D.new()
 	cam.fov = 60.0
@@ -532,9 +534,9 @@ func _process(delta: float) -> void:
 		hero.set_walk(0.0)
 		if bots != null:
 			bots.golden_pose()
-		if hud.screen in ["bag", "shop"]:
-			hero.rotation.y = cam_yaw + PI + sin(_t * 0.9) * 0.6
 		mover._update_camera(delta)
+		if hud.screen in ["bag", "shop"]:
+			hud.show_gear(hero, cam, cam_yaw, _t)
 		return
 	mover._move_hero(delta)
 	mover._update_camera(delta)
@@ -625,7 +627,7 @@ func pvp_answer(action: String, card := {}) -> void:
 ## Lay a kill's loot (loot.gd drops) on the ground around `at`.
 func lay_loot(at: Vector3, drops: Array) -> void:
 	if loot == null:
-		loot = OverworldLoot.new(self)
+		loot = (load("res://scripts/overworld_loot.gd") as GDScript).new(self)
 	loot.drop(at, drops)
 
 
@@ -636,6 +638,10 @@ func duel_done(won: bool, d) -> void:
 ## The level changed: at Safe the figures let go of what Safe does not draw (FighterVisual.release_rig).
 func hero_follow_quality() -> void:
 	_hero_rev = FighterVisual.follow_quality(_hero_rev)
+	if _appearance_rev != Run.appearance_rev and is_instance_valid(hero):
+		_appearance_rev = Run.appearance_rev
+		if not FighterVisual.is_placeholder(hero):
+			hero.configure(FighterVisual.hero_cfg())
 
 
 func refresh_hero() -> void:

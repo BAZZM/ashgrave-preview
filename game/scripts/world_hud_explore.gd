@@ -19,6 +19,8 @@ var h: WorldHud
 var _trk: Array = []
 ## Where a tap rests or wakes the ember trail (set as its line is drawn).
 var guide_rect := Rect2()
+var job_rect := Rect2()
+var _caption_rect := Rect2()
 var _trk_rev := -1
 var _mk := {}
 var _mk_rev := -1
@@ -28,11 +30,18 @@ func _init(hud: WorldHud) -> void:
 	h = hud
 
 
+func _moves() -> Rect2:
+	return Rect2(h.size.x - 176, 104, 126, 48)
+
+
 ## A tap while exploring (no screen open).
 func press(index: int, pos: Vector2) -> void:
 	var world := h.world
 	var size := h.size
 	if world.get("war") != null and world.war.press(h, pos):
+		return
+	if world.get("war") == null and h._tap(_moves(), 6.0).has_point(pos):
+		h.open("moves")
 		return
 	var bld: Variant = h._builder()
 	if h._can_build():
@@ -41,7 +50,7 @@ func press(index: int, pos: Vector2) -> void:
 			return
 		if bld != null and bld.active:
 			var bar := h._build_bar()
-			for i in bar.size():
+			for i in bar.size() if Look.touch() else 0:
 				if h._tap(bar[i], 6.0).has_point(pos):
 					bld.pick = bld.ORDER[i]
 					return
@@ -54,10 +63,13 @@ func press(index: int, pos: Vector2) -> void:
 	if world.is_land and Look.touch() and h._buttons().jump.has_point(pos) and (bld == null or not bld.active):
 		world.mover.try_jump()
 		return
-	if h._caption != "" and pos.y > size.y * 0.72 and absf(pos.x - size.x * 0.5) < size.x * 0.3:
+	var on_caption := pos.y > size.y * 0.72 and absf(pos.x - size.x * 0.5) < size.x * 0.3
+	if _caption_rect.has_area() and not Look.touch() and Look.cel():
+		on_caption = _caption_rect.has_point(pos)
+	if h._caption != "" and on_caption:
 		h._caption_age = 99.0
 		return
-	# Mouse and keyboard: the prompt at the foot of the screen ("E TALK") is a button too (under a caption, the first press clears the caption).
+	# The visible prompt is also a button while a caption is on screen.
 	if not Look.touch() and world.gather_progress < 0.0 and world.prompt() != "" and LookUi.prompt_rect(size, h._font, world.prompt()).grow(12.0).has_point(pos):
 		world.interact()
 		return
@@ -72,6 +84,8 @@ func press(index: int, pos: Vector2) -> void:
 		h.open("bag")
 	elif h._tap(b.map).has_point(pos):
 		h.open("map")
+	elif h._can_build() and bld != null and bld.active and not Look.touch() and bld.press(pos):
+		return
 	elif world.prompt() != "" and b.act.has_point(pos):
 		world.interact()
 	elif pos.x < size.x * 0.45 and h._stick_touch == -1:
@@ -122,6 +136,7 @@ func draw(s: Vector2) -> void:
 	var world := h.world
 	var war: Variant = world.get("war")
 	var reach := 22.0 if world.is_land else 11.0
+	var labels: Array[Rect2] = []
 	for e in world.ents:
 		var wp: Vector3 = e.pos + Vector3(0, float(e.get("height", 2.0)), 0)
 		var d: float = (e.pos as Vector3).distance_to(world.hero_pos)
@@ -136,11 +151,28 @@ func draw(s: Vector2) -> void:
 				var gap: int = int(Land.FOES[e.wild].level) - Run.combat_level()
 				col = Color(1.0, 0.35, 0.3) if gap > 4 else (Color(1.0, 0.85, 0.4) if gap > -3 else Color(0.5, 1.0, 0.55))
 		col.a = clampf((reach - d) / 4.0, 0.0, 1.0)
-		h._text(e.label, world.cam.unproject_position(wp), 20, col)
+		var xy: Vector2 = world.cam.unproject_position(wp)
+		if e.type == "node" and d > 3.0:
+			var zone := Rect2(xy - Vector2(60, 19), Vector2(120, 24))
+			var covered := false
+			for taken in labels:
+				if taken.intersects(zone):
+					covered = true
+					break
+			if covered:
+				continue
+			labels.append(zone)
+		h._text(e.label, xy, 20, col)
 		if e.type in ["npc", "smith"] and _marked(e.id):
 			h._text("!", world.cam.unproject_position(wp) + Vector2(0, -26), 38, Color(1.0, 0.85, 0.3, col.a))
 
-	h._text(world.place_name(), Vector2(56, 52), 30, GOLD, false)
+	if Look.cel() and war == null:
+		# A dark, cut paper edge keeps the counters legible against ash and snow.
+		h.draw_colored_polygon(PackedVector2Array([Vector2(30, 18), Vector2(382, 18), Vector2(351, 122), Vector2(30, 122)]), Color(0.055, 0.041, 0.052, 0.83))
+		if not Look.lean():
+			h.draw_rect(Rect2(30, 18, 6, 104), Color("#be2130"))
+			h.draw_line(Vector2(42, 60), Vector2(338, 60), Color("#813033"), 1.5)
+	h._text(world.place_name(), Vector2(52, 52), 30, GOLD, false, 295)
 	var sub := "Combat %d     Total level %d" % [Run.combat_level(), Run.total_level()]
 	if not world.is_land:
 		sub = "Tier %d of %d     Combat %d" % [world.tier, Run.FLOORS, Run.combat_level()]
@@ -150,7 +182,13 @@ func draw(s: Vector2) -> void:
 	else:
 		h._text(sub, Vector2(58, 80), 18, Color(1, 1, 1, 0.75), false)
 		h._garlic(Vector2(68, 106), 11.0)
-		h._text("%d garlic     %d flasks" % [Run.data.gold, Run.data.potions], Vector2(86, 113), 20, Color(1, 1, 1, 0.9), false)
+		h._text("%d garlic     %d %s" % [Run.data.gold, Run.data.potions, "flask" if Run.data.potions == 1 else "flasks"], Vector2(86, 110), 19, Color.WHITE, false, 254)
+		var mr := _moves()
+		if Look.lean() and Look.cel():
+			h.draw_rect(mr, Color(0.055, 0.041, 0.052, 0.89))
+		else:
+			h._box(mr)
+		h._text("MOVES" if Look.touch() else "H   MOVES", mr.get_center() + Vector2(0, 7), 19, GOLD)
 
 	var b := h._buttons()
 	for key in (["bag", "map", "skills", "quests"] if world.is_land else ["bag", "map", "skills"]):
@@ -213,27 +251,47 @@ func draw(s: Vector2) -> void:
 	if _trk_rev != Quests.rev:
 		_trk_rev = Quests.rev
 		_trk = h.tracker_lines()
-	var qy := 166.0 if world.is_land and not Run.data.task.is_empty() else 140.0
+	var gd: Variant = world.get("guide")
+	var detour: bool = gd != null and gd.job != ""
+	var qy := 166.0 if world.is_land and (detour or not Run.data.task.is_empty()) else 140.0
 	for line in ([] if war != null else _trk):
 		h._text(line, Vector2(58, qy), 15, Color(1.0, 0.9, 0.6, 0.85), false, 520.0)
 		qy += 22.0
 	# The ember trail's line (overworld_guide.gd): where the story leans, and the tap that rests or wakes the trail.
 	guide_rect = Rect2()
-	var gd: Variant = world.get("guide")
 	if gd != null and war == null:
 		var gl: String = gd.line()
 		if gl != "":
 			h._diamond(Vector2(48, qy - 5.0), 5.0, Color(1.0, 0.42, 0.1, 0.95 if gd.on else 0.4))
 			h._text(gl, Vector2(58, qy), 15, Color(1.0, 0.62, 0.3, 0.95 if gd.on else 0.55), false, 520.0)
 			guide_rect = h._tap(Rect2(40, qy - 18.0, 420, 24), 8.0)
-	if world.is_land and not Run.data.task.is_empty():
+	job_rect = Rect2()
+	if world.is_land and (detour or not Run.data.task.is_empty()):
 		var tk: Dictionary = Run.data.task
-		h._text("Hunt: %s %d of %d" % [Land.FOES[tk.foe].name, tk.have, tk.need], Vector2(58, 140), 17, Color(1, 1, 1, 0.75), false)
+		var label := "Visit the Tally Post" if gd == null or gd.job != "smith" else "Return to the smith"
+		if not tk.is_empty():
+			label = "Hunt: %s %d of %d" % [Land.FOES[tk.foe].name, tk.have, tk.need]
+			if gd != null:
+				label = ("Collect %d garlic" % tk.gold) if int(tk.have) >= int(tk.need) else ("%s  ·  %d garlic" % [label, tk.gold])
+		if gd != null:
+			var action := "Story" if detour else "Track job"
+			label += "     " + (action if Look.touch() else "[T] " + action)
+			job_rect = Rect2(38, 120, 426, 31)
+			if detour:
+				h.draw_rect(job_rect, Color(0.13, 0.055, 0.06, 0.9))
+		h._text(label, Vector2(58, 141 if detour else 140), 17, GOLD if detour else Color(1, 1, 1, 0.75), false, 392 if gd != null else 518)
 
+	if world.is_land and war == null and world.get("loot") != null:
+		world.loot.draw_finds(h, qy + 22.0)
 	if h._caption != "":
 		var a := clampf(h._caption_age * 3.0, 0.0, 1.0)
 		var cap := _caption_place(s, b)
-		h._wrapped(h._caption, cap.pos, 22, Color(1, 0.95, 0.85, a), cap.width)
+		# Leave the complete interaction target or gathering progress visible.
+		var reserve: bool = Look.cel() and not Look.touch() and (prompt != "" or world.gather_progress >= 0.0)
+		var box := h._wrapped(h._caption, cap.pos, 22, Color(1, 0.95, 0.85, a), cap.width, s.y - 140.0 if reserve else INF)
+		_caption_rect = box if reserve else Rect2()
+	else:
+		_caption_rect = Rect2()
 	if world.is_land and war == null:
 		_draw_dash(b.dash)
 	# The trail runs off the screen (behind the camera, or to a side): an ember arrowhead at the edge, toward it.
@@ -256,6 +314,8 @@ func draw(s: Vector2) -> void:
 				var r: float = 17.0 * k * float(o[1])
 				h.draw_colored_polygon(PackedVector2Array([at + dir * r, at - dir * r * 0.6 + side * r * 0.8, at - dir * r * 0.15,
 						at - dir * r * 0.6 - side * r * 0.8]), o[0])
+	if bld != null and h._can_build():
+		bld.wheel.draw(h)
 
 
 ## The names over villagers near the hero, behind an open conversation.
@@ -299,18 +359,20 @@ func _caption_place(s: Vector2, b: Dictionary) -> Dictionary:
 ## While building: the piece bar (its key on a keyboard), what the picked piece needs or why it cannot go there, and TAKE.
 func _draw_build(s: Vector2, bld: Variant, b: Dictionary) -> void:
 	var bar := h._build_bar()
-	for i in bar.size():
-		var id: String = bld.ORDER[i]
-		var r: Rect2 = bar[i]
-		h._box(r, id == bld.pick)
-		h._text(String(bld.PIECES[id].short), r.get_center() + Vector2(0, 6), 15, Color.WHITE if id == bld.pick else Color(1, 1, 1, 0.7))
-		if not Look.touch():
-			h._text(str(i + 1), Vector2(r.end.x - 9, r.position.y + 14), 12, Color(1, 1, 1, 0.5))
-	var ok: bool = bld.prompt() == "PLACE"
-	h._text(bld.status(), Vector2((bar[0].position.x + bar[-1].end.x) * 0.5, 180), 17, Color(0.6, 1.0, 0.65) if ok else Color(1.0, 0.6, 0.5))
+	var mid: float = (bar[0].position.x + bar[-1].end.x) * 0.5
+	var hue := Color(0.6, 1.0, 0.65) if bld.prompt() == "PLACE" else Color(1.0, 0.6, 0.5)
 	if not Look.touch():
-		h._text("E place     X take down     1-9 piece     B done", Vector2((bar[0].position.x + bar[-1].end.x) * 0.5, 204), 14, Color(1, 1, 1, 0.55))
+		# Mouse, keys and pad choose on the wheel, so the row of boxes is for fingers only.
+		# Left of the MOVES card; the wheel says the same itself while it is open.
+		if not bld.wheel.on:
+			h._text(bld.status(), Vector2(mid - 60.0, 124), 20, hue)
+			h._text("Click: place     Drag: lay a run     Hold B or right mouse: wheel     Tap B: done", Vector2(mid - 60.0, 150), 14, Color(1, 1, 1, 0.75), true, 620.0)
 	else:
+		for i in bar.size():
+			var id: String = bld.ORDER[i]
+			h._box(bar[i], id == bld.pick)
+			h._text(String(bld.PIECES[id].short), bar[i].get_center() + Vector2(0, 6), 15, Color.WHITE if id == bld.pick else Color(1, 1, 1, 0.7))
+		h._text(bld.status(), Vector2(mid, 180), 17, hue)
 		var tr: Rect2 = b.jump
 		h.draw_circle(tr.get_center(), 62.0, Color(0, 0, 0, 0.4))
 		h.draw_arc(tr.get_center(), 62.0, 0, TAU, 40, Color(1, 1, 1, 0.6), 3.0, true)
@@ -329,7 +391,9 @@ func _draw_dash(r: Rect2) -> void:
 			var fl := clampf(px - i, 0.0, 1.0)
 			if fl > 0.0:
 				h._diamond(pc, 7.0 * (0.4 + 0.6 * fl), Color(GOLD.r, GOLD.g, GOLD.b, 0.35 + 0.65 * fl))
-		h._text("SHIFT  dash     SPACE  jump, again in the air (run up to leap high)", Vector2(52.0 + n * 22.0 + 4.0, h.size.y - 38.0), 15, Color(1, 1, 1, 0.6), false)
+		var x := 52.0 + n * 22.0 + 4.0
+		h.draw_rect(Rect2(x - 8, h.size.y - 63, 400, 36), Color(0.055, 0.04, 0.05, 0.78))
+		h._text("WASD  move    E  interact    SHIFT  dash    SPACE  jump", Vector2(x, h.size.y - 39.0), 16, Color.WHITE, false, 384)
 		return
 	if h._builder() == null or not h._builder().active:
 		_draw_jump(h._buttons().jump)

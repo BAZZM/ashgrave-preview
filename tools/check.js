@@ -599,6 +599,66 @@ scenario('duel-tower', 'a tower guardian duel (floor 1) runs to a result', (ctx)
   verify: expectResult(/^RESULT \w+ The Cinder Warden /),
 }));
 
+// The camera fit (duel_fit.gd): every foe stands whole on the screen, its head and headgear under the name panel.
+// The first client starts a duel with the Abbess, then faces each foe in turn (`--fit-tour`, duel_bot.gd), at 16:9, and
+// is resized to a narrow window on the last; the second is a tall window from the start. FIT_SHOTS=DIR keeps a picture
+// of each (FIT_VIEW=WxH sets the first client's window and drops the second, FIT_KEYS=a,b,c its foes, FIT_CLOSE=a,b the
+// foes also shot close, FIT_ARGS how the duel is reached in place of --autoplay=idle --wild=, for one in the world).
+const FIT_FOES = ('abbess,king,jamsheed,guardian1,guardian2,guardian3,guardian4,guardian5,gaz,precentor,raider,' +
+  'brute,keeper,seer,pyre,wight,bandit,hexer,thrall,poacher,elite1,elite2,elite3,elite4,elite5').split(',');
+scenario('duel-fit', 'every tall foe stands whole on the screen in a duel: head under the name panel, feet in view; an ordinary one keeps the normal framing', async (ctx) => {
+  const notes = [];
+  let ok = true;
+  const shots = process.env.FIT_SHOTS;
+  const size = (s, d) => { const [width, height] = (s || d).split('x').map(Number); return { width, height, dpr: 1 }; };
+  const keys = process.env.FIT_KEYS ? process.env.FIT_KEYS.split(',') : FIT_FOES;
+  const close = (process.env.FIT_CLOSE ?? 'abbess,king,jamsheed,guardian4,wight').split(',').filter((k) => keys.includes(k));
+  const runs = [['wide', size(process.env.FIT_VIEW, '640x360'), keys, { width: 817, height: 645 }],
+    ['narrow', size(null, '390x844'), ['abbess', 'king', 'jamsheed', 'thrall'], null]];
+  if (process.env.FIT_VIEW) runs.pop();
+  for (const [label, view, foes, then] of runs) {
+    const relay = await ctx.newRelay();
+    const c = await ctx.client(label, view);
+    const how = process.env.FIT_ARGS ? process.env.FIT_ARGS.split(' ') : ['--autoplay=idle', `--wild=${foes[0]}`];
+    await c.start(ctx.base, [...how, `--fit-tour=${foes.join(',')}`, ...(label === 'wide' && close.length ? [`--fit-close=${close.join(',')}`] : []), `--fit-hold=${shots ? 6 : 0.3}`], [relay.url]);
+    let taken = 0;
+    const end = Date.now() + 600 * 1000;
+    while (Date.now() < end && !c.find(/^FITTOUR done/) && !c.errors.length) {
+      await sleep(250);
+      if (!shots) continue;
+      const due = c.lines.filter((l) => /^(FITCHECK \S+ shot=home|FITVIEW) /.test(l));
+      while (taken < due.length) {
+        const [, key, shot] = /foe=(\w+) shot=(\w+)/.exec(due[taken++]);
+        await sleep(600);
+        fs.mkdirSync(shots, { recursive: true });
+        await c.page.screenshot({ path: path.join(shots, `${key}-${view.width}x${view.height}${shot === 'home' ? '' : `-${shot}`}.png`) }).catch(() => {});
+      }
+    }
+    if (then && !c.errors.length) {
+      await c.page.setViewportSize(then);
+      await waitUntil([c], () => c.find(/^FITTOUR resized/), 90);
+    }
+    notes.push(...errorNotes([c]));
+    const lines = c.lines.filter((l) => /^FITCHECK /.test(l));
+    const want = foes.length + (label === 'wide' ? 5 * close.length : 0) + (then ? 1 : 0);
+    if (lines.length !== want) { ok = false; notes.push(`${label}: wanted ${want} FITCHECK lines, saw ${lines.length}`); }
+    const bad = [];
+    lines.forEach((l, i) => {
+      const kv = Object.fromEntries(l.split(' ').slice(1).map((p) => p.split('=')));
+      // Under the panel (or, in the finisher, the cinematic bar) by most of the margin (3% of the screen; the fit aims at
+      // all of it), feet on the screen; and no step back for a foe of ordinary height. A punch only has to clear it.
+      const margin = kv.shot === 'punch' ? 0.02 : 0.025;
+      const good = Number(kv.height) > 1 && Number(kv.top_px) >= Number(kv.panel_px) + margin * Number(kv.screen_px) &&
+        Number(kv.feet_px) <= Number(kv.screen_px) && (kv.foe !== 'wight' || Number(kv.cam_tall) === 0);
+      if (!good) { ok = false; bad.push(l); }
+      if (kv.shot === 'home') notes.push(`${good ? 'ok ' : 'BAD'} ${label}${then && i === lines.length - 1 ? ' resized' : ''}: ${l.slice(9)}`);
+    });
+    notes.push(`${label}: ${lines.length - bad.length} of ${lines.length} shots whole${bad.map((l) => `\n        BAD ${l}`).join('')}`);
+    await c.close();
+  }
+  return { ok, notes };
+}, true);
+
 // ---- 2b. tower walls (world_bot.gd): the tower opens directly (--shot-when=towermap
 // with no --shot only routes the land to the tower) and the bot works in logic steps.
 
@@ -819,7 +879,7 @@ scenario('cleanse', 'BOOOKINESS: kills, hunts and quests raise a region from WEL
   return { ok, notes };
 });
 
-scenario('jump', 'world jump: height grows with the run-up, a double jump doubles it, a sprint clears the tallest tree (8.6 u), water, foes and the rules hold', async (ctx) => {
+scenario('jump', 'world jump: height grows with the run-up, a double jump doubles it, a sprint clears the tallest tree (8.6 u) and the river, the lake puts the hero back on its shore, roofs hold them, foes go round houses, and the rules hold', async (ctx) => {
   const relay = await ctx.newRelay();
   const c = await ctx.client('bot');
   c.stopRe = /^JUMP (done|fail)/;
@@ -866,7 +926,13 @@ scenario('jump', 'world jump: height grows with the run-up, a double jump double
   }
   const w = (a.water || [])[0] || {};
   if (w.missing) row('sprint jump at the lake', 'a shore with a clear run-up exists', 'missing', false);
-  else row('sprint jump at the lake: never over water, lands on the shore', 'in_water=false, landed, not blocked', `in_water=${w.in_water} landed=${w.landed} blocked=${w.blocked}`, w.in_water === 'false' && w.landed === 'true' && w.blocked === 'false');
+  else row('sprint jump at the lake: into the water once, then back on the shore', 'in_water=true, dunks=1, landed, not blocked', `in_water=${w.in_water} dunks=${w.dunks} landed=${w.landed} blocked=${w.blocked}`, w.in_water === 'true' && w.dunks === '1' && w.landed === 'true' && w.blocked === 'false');
+  const rv = (a.river || [])[0] || {};
+  row('sprint jump at the river: across it, dry', 'across=true, dunks=0, landed, not blocked', `across=${rv.across} over_water=${rv.over_water} dunks=${rv.dunks} landed=${rv.landed} blocked=${rv.blocked}`, rv.across === 'true' && rv.over_water === 'true' && rv.dunks === '0' && rv.landed === 'true' && rv.blocked === 'false');
+  const rf = (a.roof || [])[0] || {};
+  row('a running double jump lands on a house roof, stays there, and walks off it to free ground', 'on, 3 to 6 u up, stays, off, not blocked', `on=${rf.on} up=${rf.up} stays=${rf.stays} off=${rf.off} blocked=${rf.blocked}`, rf.on === 'true' && n(rf.up) >= 3 && n(rf.up) <= 6 && rf.stays === 'true' && rf.off === 'true' && rf.blocked === 'false');
+  const ch = (a.chase || [])[0] || {};
+  row('a foe behind a house comes round it, not through it', 'through=0, gap under 2.7, went further than the straight line', `through=${ch.through} gap=${ch.gap} went=${ch.went} t=${ch.t}`, ch.through === '0' && n(ch.gap) < 2.7 && n(ch.went) > 8.5);
   const f = (a.foe || [])[0] || {};
   row('sprint jump over a foe: no duel', 'duel=false, high over it', `duel=${f.duel} over=${f.over}`, f.duel === 'false' && n(f.over) >= 2);
   const an = (a.anim || [])[0] || {};
@@ -1453,11 +1519,13 @@ const BUDGET = {
       // the rule would have lowered was left as it was. Before: the 11 Dec limits, about 2 MB over their readings.
       // 19 Dec 2026 (owner, card: "Raise phone title limit to 77 MB"): the combat pass (PR 99) and the anime pass, heir and
       // blades (PRs 102-104) took the phone title to 75.4 MB malloc, 24.9 MB video. Title raised to 77 MB and 26 MB video.
+      // 20 Dec 2026 (owner, card: "Raise them to fit"): the ember trail (PR 113) and the tougher fights (PR 110) read ruins
+      // 162 and ashlands 151 draws, duel-solo 77.2 and tower 64.3 MB. Draws there +15, those two malloc limits +2 MB; title video 26 to 27 (26.3 read); duel-pack 71 to 73 (71.1 read).
       name: 'phone (safe) 844x390@2', view: { width: 844, height: 390, dpr: 2, audio: true }, quality: 'safe', heap: 116,
       phases: {
-        'title': [77, 26, 230], 'land-village': [69, 23.5, 300], 'land-meadow': [70, 24.5, 200], 'land-forest': [67, 20, 180],
-        'land-marsh': [68, 20, 220], 'land-quarry': [68, 20, 230], 'land-ruins': [76, 25.5, 150], 'land-ashlands': [74, 25, 140],
-        'duel-solo': [76, 25, 320], 'tower': [64, 17, 210], 'duel-pack': [71, 21, 250],
+        'title': [77, 27, 230], 'land-village': [69, 23.5, 300], 'land-meadow': [70, 24.5, 200], 'land-forest': [67, 20, 180],
+        'land-marsh': [68, 20, 220], 'land-quarry': [68, 20, 230], 'land-ruins': [76, 25.5, 165], 'land-ashlands': [74, 25, 155],
+        'duel-solo': [78, 25, 320], 'tower': [66, 17, 210], 'duel-pack': [73, 21, 250],
       },
     },
   ],
