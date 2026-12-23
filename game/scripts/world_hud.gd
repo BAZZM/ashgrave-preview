@@ -6,10 +6,12 @@ extends Control
 ##   world_hud_explore.gd   the title and the screen while exploring (labels over figures, buttons, stick, dash, tracker)
 ##   world_hud_talk.gd      a conversation
 ##   world_hud_gear.gd      the bag and the smith (gear by slot, buying, selling, honing)
+##   world_hud_bag.gd       the bag and the smith in the cel look, laid out on a cloth (world_hud_gear.gd draws the fallback look's)
 ##   world_hud_craft.gd     a crafting station and the trader (lists of recipes or materials)
 ##   world_hud_skills.gd    skills and perks
 ##   world_hud_journal.gd   the quest journal
 ##   world_hud_players.gd   the players online
+##   world_hud_clan.gd      founding a clan, its page and its vault
 ##   world_hud_map.gd       the land's map and the tower's (with Unstuck and Quality)
 ## The parts hold no state of the HUD's own (only caches of what they lay out); everything a robot or a test reads stays
 ## here, under the names it always had.
@@ -42,6 +44,7 @@ var screen := "":
 var craft_skill := "smithing"
 var page := 0
 var tab := "weapon"
+var pick := ""  # the thing in the bag that is pointed at (world_hud_bag.gd)
 var build := Run.BUILD  # the build number on the title; pin_bot fixes it so a release does not change the pins
 
 var _font: Font
@@ -72,7 +75,7 @@ var _drawn_key: Array = []
 var explore: Explore
 ## The screens other than exploring are compiled on first use, not at the title (10 Dec, phone tier: a compiled script
 ## costs malloc for as long as the session lasts; docs/PERF_BUDGET.md, "Two tiers"). Read them through these names.
-const PARTS := {"talker": "talk", "gear": "gear", "lists": "craft", "skills": "skills", "journal": "journal", "players": "players", "map": "map", "moves": "moves"}
+const PARTS := {"talker": "talk", "gear": "gear", "lists": "craft", "skills": "skills", "journal": "journal", "players": "players", "map": "map", "moves": "moves", "clan": "clan"}
 var _parts := {}
 var talker:
 	get: return _part("talker")
@@ -92,7 +95,8 @@ var map:
 
 func _part(key: String) -> Variant:
 	if not _parts.has(key):
-		_parts[key] = (load("res://scripts/world_hud_%s.gd" % PARTS[key]) as GDScript).new(self)
+		var file: String = "bag" if key == "gear" and Look.cel() else PARTS[key]
+		_parts[key] = (load("res://scripts/world_hud_%s.gd" % file) as GDScript).new(self)
 	return _parts[key]
 
 
@@ -164,13 +168,23 @@ func open(which: String) -> void:
 	screen = which
 	page = 0
 	_jr_page = 0
-	tab = "weapon"
+	tab = "all" if which == "bag" and Look.cel() else "weapon"
+	pick = ""
+	if Look.cel():
+		sell_mode = false
 	world.stick = Vector2.ZERO
 	_stick_touch = -1
 
 
 func _buttons() -> Dictionary:
 	var s := size
+	if Look.cel():
+		# Round seals (ink_ui.gd), each with its name under it.
+		var seals := {"act": Rect2(s.x - 230, s.y - 220, 170, 170), "dash": Rect2(s.x - 380, s.y - 180, 130, 130), "jump": Rect2(s.x - 380, s.y - 370, 130, 130)}
+		var row := ["bag", "map", "skills", "quests", "online", "build"]
+		for i in row.size():
+			seals[row[i]] = Rect2(s.x - 114 - i * 86.0, 12, 80, 84)
+		return seals
 	return {
 		"act": Rect2(s.x - 230, s.y - 220, 170, 170),
 		"dash": Rect2(s.x - 380, s.y - 180, 130, 130),
@@ -235,6 +249,8 @@ func _input(event: InputEvent) -> void:
 		return
 	if screen == "" and world.started and _can_build() and _build_input(event):
 		return
+	if screen == "clan" and event is InputEventKey and event.pressed and _part("clan").key(event):
+		return
 	if event is InputEventScreenTouch:
 		if event.pressed:
 			if fitting != null and fitting.press(event.index, event.position, size.x):
@@ -256,6 +272,12 @@ func _input(event: InputEvent) -> void:
 		elif event.index == _look_touch:
 			world.cam_yaw -= event.relative.x * 0.006
 			world.look_cool = 2.5
+	elif event is InputEventMouseMotion:
+		if screen in ["bag", "shop"] and Look.cel():
+			gear.hover(event.position)
+	elif event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
+		if screen in ["bag", "shop"] and Look.cel():
+			gear.turn(1 if event.button_index == MOUSE_BUTTON_WHEEL_DOWN else -1)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_E, KEY_SPACE, KEY_ENTER:
@@ -272,6 +294,11 @@ func _input(event: InputEvent) -> void:
 			KEY_M: open("map") if screen == "" else _close()
 			KEY_K: open("skills") if screen == "" else _close()
 			KEY_J: open("quests") if screen == "" else _close()
+			KEY_C:
+				if screen != "":
+					_close()
+				elif world.started and _can_build():
+					open("clan")
 			KEY_H:
 				if screen == "moves":
 					_close()
@@ -288,6 +315,8 @@ func _input(event: InputEvent) -> void:
 			KEY_ESCAPE:
 				if screen == "" and _builder() != null and _builder().active:
 					_builder().toggle()
+				if screen == "" and world.get("clan") != null:
+					world.clan.cancel()
 				_close()
 			KEY_X:
 				if screen == "" and _builder() != null and _builder().active:
@@ -416,6 +445,9 @@ func _press(index: int, pos: Vector2) -> void:
 	if screen == "players":
 		players.press(pos)
 		return
+	if screen in ["clan", "vault"]:
+		_part("clan").press(pos)
+		return
 	if screen == "map" and map.press(pos):
 		return
 	if screen == "quests":
@@ -452,6 +484,8 @@ func _process(delta: float) -> void:
 		if Art.cached() > 0:
 			Art.release("icon_")
 			Art.release("frame_")
+		if _art_screen in ["bag", "shop"] and Look.cel():
+			explore.InkUi.release("bag ")
 		_art_screen = screen
 	if _art_title and world.started:
 		Art.release("ui_title")
@@ -479,7 +513,7 @@ func _process(delta: float) -> void:
 ## Everything a still screen's drawing reads: the HUD's own state, the save (every figure these screens show comes from
 ## Run.data and the fixed tables), the quest revision, the input device's wording and the quality level (the faces).
 func _still_key() -> Array:
-	return [screen, fitting != null, size, tab, page, sell_mode, craft_skill, _jr_page, _note if _note_age < 2.5 else "", Look.touch(), Run.quality_rev,
+	return [screen, fitting != null, size, tab, page, pick, sell_mode, craft_skill, _jr_page, _note if _note_age < 2.5 else "", Look.touch(), Run.quality_rev,
 		Quests.rev, Run.data.hash(), is_visible_in_tree()]
 
 
@@ -607,6 +641,7 @@ func _draw() -> void:
 		"perks": skills.draw_perks(s)
 		"boons": skills.draw_boons(s)
 		"players": players.draw(s)
+		"clan", "vault": _part("clan").draw(s)
 		"talk": talker.draw(s)
 		"craft", "store": lists.draw(s)
 		_: gear.draw(s)
