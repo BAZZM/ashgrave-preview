@@ -1,5 +1,6 @@
 extends Node
 
+const Kit := preload("res://scripts/overworld_kit.gd")
 const Solids := preload("res://scripts/solids.gd")
 const Look := preload("res://scripts/look.gd")  # art-direction looks (--look=a Cinderlight); off without the argument
 
@@ -59,6 +60,8 @@ const LOOK_MAX := 2.5
 const LOOK_EASE := 4.0
 const CAM_FOLLOW := 8.0
 const CAM_FOLLOW_RUN := 4.0
+## Ground this much above the hero's feet, between them and the camera, is a cliff the camera does not go into or over.
+const CAM_CLIFF := 4.5
 const CAM_DIST := 6.6
 const CAM_DIST_SPRINT := 7.4
 const FOV := 60.0
@@ -128,6 +131,7 @@ var ow: Overworld
 var _walked := 0.0
 var _pace := 1.0
 var _road := 0.0
+var _bog_said := 0.0
 var _on_road := 0.0
 var _run := 0.0
 var _sprint := 0.0
@@ -146,6 +150,12 @@ var _f_moved := 0.0
 var _f_want := 0.0
 var _look := Vector2.ZERO
 var _cam_done := false
+## Asked for each frame by a fight in the land (war_fight.gd) while a foe is locked: the view swings to the hero's right
+## and up a little, so the foe in front is not behind the hero's back.
+var aside := false
+var _aside := 0.0
+const ASIDE_TURN := 0.42
+const ASIDE_UP := 0.5
 ## Dash state: _dash_t is seconds into the dash, or -1 when not dashing.
 var _dash_t := -1.0
 var _dash_dir := Vector3.ZERO
@@ -189,6 +199,10 @@ var land_nudges := 0
 ## Highest feet height (world y) of the jump in progress, for the landing sound; a fall longer than
 ## HEAVY_FALL units lands heavy (a sprint jump does, a run jump does not).
 var _fall_top := 0.0
+## A clan's ward turned the hero back: when it may show itself again, and how often it has (for tests).
+const WARD_AGAIN := 1.5
+var _ward_next := 0.0
+var ward_count := 0
 var _from_y := 0.0  # the height the jump or the fall began at
 const HEAVY_FALL := 5.0
 
@@ -340,7 +354,24 @@ func chunks_ready(p: Vector3) -> bool:
 
 
 func is_free(p: Vector3) -> bool:
-	return chunks_ready(p) and not ow.terrain._blocked(p)
+	return chunks_ready(p) and not ow.terrain._blocked(p) and not _warded(p)
+
+
+## Whether a clan's ward keeps the hero from going to p, at any height (ward.gd). seen: it shows itself, now and then.
+func _warded(p: Vector3, seen := false) -> bool:
+	for s in ow.wards:
+		var ward: GDScript = load("res://scripts/ward.gd")
+		var key: String = ward.bars(s, Run.data.pid, Vector2(ow.hero_pos.x, ow.hero_pos.z), Vector2(p.x, p.z))
+		if key == "":
+			continue
+		if seen and _clock >= _ward_next:
+			_ward_next = _clock + WARD_AGAIN
+			ward_count += 1
+			ward.answer(ow, key, _air_y if _air else _feet)
+			if _air:
+				Run.captions.append("The ward turns you back. Break a wall and go in that way.")
+		return true
+	return false
 
 
 ## The nearest free point from min_r out to FREE_MAX, or null.
@@ -505,6 +536,8 @@ func _move_hero(delta: float) -> void:
 	var keys := Vector2.ZERO
 	if not scripted:
 		keys = WorldHud.move_keys(ow.stick)
+		if ow.raid != null:
+			keys *= ow.raid.pace()
 	_f_moved = 0.0
 	_f_want = 0.0
 	var n := clampi(ceili(delta / (1.0 / 60.0 if scripted else MAX_STEP)), 1, 120)
@@ -594,9 +627,17 @@ func _step(dt: float, stick: Vector2) -> void:
 	else:
 		_in_hist.clear()
 	_sprint = move_toward(_sprint, 1.0 if _sprinting else 0.0, dt / (SPRINT_BUILD if _sprinting else SPRINT_EASE))
+	_bog_said = maxf(0.0, _bog_said - dt)
 	_on_road = 1.0 if Land.road_dist(ow.hero_pos.x, ow.hero_pos.z) < ROAD_WIDTH else 0.0
 	_road = move_toward(_road, _on_road, dt * ROAD_BLEND)
 	var base := lerpf(lerpf(WALK_SPEED, RUN_SPEED, _run), SPRINT_SPEED, _sprint)
+	if ow.hero_pos.x > Land.EDGE_X and Land.in_bog(ow.hero_pos.x, ow.hero_pos.z):
+		base *= 0.55  # the Three Nabs' bogs: knee-deep peat
+		if _bog_said <= 0.0:
+			Run.captions.append("Bog. Knee-deep peat: half your pace until you are out of it. Go round the dark ground.")
+		_bog_said = 20.0
+	if ow.get_meta("laden", false):
+		base *= 0.62  # the Long Round's sack of coal (nab_race.gd)
 	var road_mult := 1.0 + (ROAD_BONUS - 1.0) * _road
 	var target := base * stick_len * road_mult * _agi if has_input else 0.0
 	_spd = move_toward(_spd, target, (ACCEL_UP if target > _spd else ACCEL_DOWN) * dt)
@@ -673,11 +714,25 @@ func _advance(v: Vector3) -> bool:
 ## Whether the hero may not be at p, at the height the feet are now. JUMP_CLEAR or more above the ground at p, only what
 ## is higher than the feet stops them, and the map's edges.
 func _hit(p: Vector3) -> bool:
+	if _warded(p, true) or _in_boss(p):
+		return true
 	if not _air and not _on:
 		return ow.terrain._blocked(p)
 	var y := _air_y if _air else _feet
 	var high := y - ow.walk_y(p.x, p.z) >= JUMP_CLEAR
 	return ow.terrain._blocked(p, JUMP_TALL_R if high else 0.0, y, _air or high)
+
+
+## A quest's boss standing on the land (Big Gaz) is walked round, not through. A step away from him is always free, so
+## nobody who begins inside him is held.
+func _in_boss(p: Vector3) -> bool:
+	var v: Variant = ow.near.get("node") if ow.near.get("type", "") == "qfoe" else null
+	if v == null or not is_instance_valid(v):
+		return false
+	var at: Vector3 = ow.near.pos
+	var was := Vector2(ow.hero_pos.x - at.x, ow.hero_pos.z - at.z).length()
+	var now := Vector2(p.x - at.x, p.z - at.z).length()
+	return now < 0.6 * absf((v as Node3D).scale.y) + 0.3 and now < was
 
 
 ## After a step on foot: what holds the hero now. Off the edge of a roof, a wall or a rock, a fall begins; the double jump
@@ -827,9 +882,9 @@ func surface() -> String:
 	if Land.on_bridge(x, z):
 		return "wood"
 	var b := Land.biome(x, z)
-	if b in ["village", "quarry", "ruins"]:
+	if b in ["village", "spa", "quarry", "ruins", "brim", "cove"]:
 		return "stone"
-	if b in ["forest", "ashlands"] or Land.road_dist(x, z) < ROAD_WIDTH + 0.6:
+	if b in ["forest", "ashlands", "moor", "strid", "edge"] or Land.road_dist(x, z) < ROAD_WIDTH + 0.6:
 		return "dirt"
 	return "grass"
 
@@ -913,10 +968,21 @@ func _update_camera(delta: float) -> void:
 	_camera(delta)
 
 
+## The least of the way from the hero to `at` the camera keeps: CAM_LEAST from them, in the wall at their back if it must
+## be, where the drawn land thins out round the lens (overworld_dress.gd look_through). The plain land of the phone tier
+## does not: 0 there, and the camera comes up as close as it has to.
+const CAM_LEAST := 2.9
+func _least(at: Vector3) -> float:
+	return minf(1.0, CAM_LEAST / maxf(0.01, Vector2(at.x - ow.hero_pos.x, at.z - ow.hero_pos.z).length())) if Kit.dressed() else 0.0
+
+
 func _camera(delta: float) -> void:
 	var showcase: bool = ow.hud != null and ow.hud.screen in ["bag", "shop"]
 	var moving: bool = ow.started and ow.hud != null and ow.hud.screen == "" and not ow._leaving
 	var yaw := ow.cam_yaw + (Look.title_yaw(ow._t) if not ow.started else 0.0)
+	_aside = lerpf(_aside, 1.0 if aside else 0.0, clampf(delta * 4.0, 0.0, 1.0))
+	aside = false
+	yaw += _aside * ASIDE_TURN
 	var back := Vector3(sin(yaw), 0, cos(yaw))
 	# Look-ahead: the view leans toward where the hero is going.
 	var ahead := (_vel * LOOK_TIME).limit_length(LOOK_MAX) if moving and not showcase else Vector2.ZERO
@@ -938,17 +1004,60 @@ func _camera(delta: float) -> void:
 	if moving and not showcase and _dash_age < FOV_DASH_IN + FOV_DASH_OUT:
 		kick = _dash_age / FOV_DASH_IN if _dash_age < FOV_DASH_IN else 1.0 - (_dash_age - FOV_DASH_IN) / FOV_DASH_OUT
 	var d := 3.3 if showcase else lerpf(CAM_DIST, CAM_DIST_SPRINT, sprint) + minf(lift() * CAM_AIR_BACK, CAM_AIR_MAX)
-	var want := ow.hero_pos + lean + back * d + Vector3(0, 1.35 if showcase else 3.3 - Look.cam_drop(), 0)
+	var want := ow.hero_pos + lean + back * d + Vector3(0, 1.35 if showcase else 3.3 - Look.cam_drop() + _aside * ASIDE_UP, 0)
+	var tight := false  # a camp's wall is nearer at the hero's back than the camera comes: it looks through it
 	if not showcase:
 		# Pulled in before a house or the town wall: nearer but as high, so it looks down over the hero instead of up its back.
 		var k: float = ow.terrain.clear_line(ow.hero_pos, want)
+		tight = ow.terrain.camp_wall < _least(want)
+		# A cliff of real ground behind the hero (Malhollow's plateau, Gordle Scar's walls) is a wall too: the camera would
+		# stand inside it, or be lifted to its top and look down through rock. It stays on the hero's side of the rise.
+		# (Looked for after the least distance is kept, and stronger than it: nearer than usual beats inside the rock.)
+		k = maxf(k, _least(want))
+		for i in range(1, 17):
+			var f := i / 16.0
+			if f > k:
+				break
+			if Land.height(lerpf(ow.hero_pos.x, want.x, f), lerpf(ow.hero_pos.z, want.z, f)) > ow.hero_pos.y + CAM_CLIFF:
+				k = maxf((i - 1) / 16.0, 0.1)
+				break
 		want = Vector3(ow.hero_pos.x + (want.x - ow.hero_pos.x) * k, want.y, ow.hero_pos.z + (want.z - ow.hero_pos.z) * k)
+		if k < 1.0:
+			# Brought right up to the hero's back it comes down too: over a shoulder, not straight down on their hair.
+			want.y = minf(want.y, ow.hero_pos.y + 1.7 + Vector2(want.x - ow.hero_pos.x, want.z - ow.hero_pos.z).length())
 	want.y = maxf(want.y, Land.height(want.x, want.z) + 1.0)
 	if _on or _air:
 		want.y = maxf(want.y, float(ow.terrain.top_under(want.x, want.z, want.y)) + 1.0)  # not in the roof the hero is on
+		if _on:
+			# Down one side of a roof with the camera on the other: high enough to see over the ridge between.
+			var from := ow.hero_pos + Vector3(0, 0.8, 0)
+			var over := want.y
+			for k: float in [0.35, 0.55, 0.75, 0.9]:
+				var p := from.lerp(want, k)
+				var top: float = ow.terrain.top_under(p.x, p.z, want.y)
+				if top > p.y - 0.4:
+					over = maxf(over, from.y + (top + 0.4 - from.y) / k)
+			want.y = minf(over, want.y + 2.2)
+	elif not showcase:
+		want.y = minf(want.y, maxf(float(ow.terrain.eave_over(want.x, want.z)) - 0.7, ow.hero_pos.y + 1.9))  # beside a house: under its eaves, not in them
+	# The cel title: low behind the heir and looking up, so roofs, keep and moon fill the view under the name.
+	var up := 0.0
+	if not ow.started and Look.cel():
+		want.y = maxf(ow.hero_pos.y + 1.5, Land.height(want.x, want.z) + 0.8)
+		up = 1.9
 	ow.cam.position = ow.cam.position.lerp(want, clampf(delta * (CAM_FOLLOW + CAM_FOLLOW_RUN * _run), 0.0, 1.0))
-	ow.cam.look_at(ow.hero_pos + lean + Vector3(0, 1.15 if showcase else 1.6 + Look.cam_lift(), 0))
+	if ow.started and not showcase:
+		ow.cam.set_meta(&"walks", Engine.get_process_frames())  # who stands at the lens is not drawn (rig_visual.gd)
+		# Behind a dash or a landing the camera is still on its way: it may not go there through a house or the town wall.
+		var at: Vector3 = ow.cam.position
+		var k: float = ow.terrain.clear_line(ow.hero_pos, at, 0.0)
+		if Kit.dressed():
+			Kit.dress().look_through(tight or k < _least(at))
+		k = maxf(k, _least(at))
+		if k < 1.0:
+			ow.cam.position = Vector3(lerpf(ow.hero_pos.x, at.x, k), at.y, lerpf(ow.hero_pos.z, at.z, k))
+	ow.cam.look_at(ow.hero_pos + lean + Vector3(0, 1.15 if showcase else 1.6 + Look.cam_lift() + up, 0))
 	ow.cam.fov = lerpf(lerpf(FOV, FOV_SPRINT, sprint), FOV_DASH, kick)
-	ow.cam.h_offset = lerpf(ow.cam.h_offset, 1.45 if showcase else 0.0, clampf(delta * 8.0, 0.0, 1.0))
+	ow.cam.h_offset = lerpf(ow.cam.h_offset, 1.45 if showcase else 1.3 if up > 0.0 else 0.0, clampf(delta * 8.0, 0.0, 1.0))
 	if ow._show_light:
 		ow._show_light.visible = showcase

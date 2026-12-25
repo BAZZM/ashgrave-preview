@@ -31,7 +31,9 @@ const AMBER := Color("#FFB45E")
 const LAMP := {"a": [2.2, 6.5], "c": [4.5, 13.0]}
 ## One spot colour per region for the Ash Ledger (the rest of the page is paper and ink).
 const SPOT := {"village": Color("#B9893A"), "meadow": Color("#8C9A4A"), "forest": Color("#4F6B4A"), "marsh": Color("#3F7A78"),
-	"quarry": Color("#A0603A"), "ruins": Color("#6A6488"), "ashlands": Color("#C4521E")}
+	"quarry": Color("#A0603A"), "ruins": Color("#6A6488"), "ashlands": Color("#C4521E"),
+	"spa": Color("#B9893A"), "dale": Color("#7A9A4A"), "moor": Color("#7A5E86"),
+	"strid": Color("#43654C"), "brim": Color("#D9A441"), "cove": Color("#8796B0"), "edge": Color("#6E5E7E"), "nab": Color("#6F9A46")}
 
 ## Cinderlight, hand-set per region (docs/ART_BIBLE.md section 2). ground: the soot the land is made of; shade: canopies and
 ## whatever stands against the sky; stone: rock and built stone; accent: the one hue the region is allowed besides ember,
@@ -45,6 +47,14 @@ const CINDER := {
 	"quarry": {"ground": Color("#4A4540"), "shade": Color("#1E1C1B"), "stone": Color("#57514B"), "accent": Color("#E0762A"), "fog": Color("#2F2A26"), "sky": Color("#4E4A48"), "lift": 1.0},
 	"ruins": {"ground": Color("#3E3F45"), "shade": Color("#18191D"), "stone": Color("#55565E"), "accent": Color("#CFC6B4"), "fog": Color("#24252C"), "sky": Color("#444858"), "lift": 0.95},
 	"ashlands": {"ground": Color("#3A3636"), "shade": Color("#120F10"), "stone": Color("#2C2829"), "accent": Color("#FF6A1E"), "fog": Color("#2C1B16"), "sky": Color("#3A3436"), "lift": 0.8},
+	"spa": {"ground": Color("#5E5843"), "shade": Color("#2A2620"), "stone": Color("#59544C"), "accent": Color("#FFCC66"), "fog": Color("#3E3428"), "sky": Color("#7A746A"), "lift": 1.5},
+	"dale": {"ground": Color("#475040"), "shade": Color("#1F241D"), "stone": Color("#4A4945"), "accent": Color("#9CBA5A"), "fog": Color("#2F312A"), "sky": Color("#505860"), "lift": 1.1},
+	"moor": {"ground": Color("#46404A"), "shade": Color("#1D1A20"), "stone": Color("#4A4C55"), "accent": Color("#A884B4"), "fog": Color("#34303A"), "sky": Color("#4E5064"), "lift": 0.95},
+	"strid": {"ground": Color("#303C32"), "shade": Color("#131A18"), "stone": Color("#3E4448"), "accent": Color("#6FBF8E"), "fog": Color("#26322F"), "sky": Color("#46545A"), "lift": 0.95},
+	"brim": {"ground": Color("#52472F"), "shade": Color("#211E18"), "stone": Color("#454C5C"), "accent": Color("#E8C24A"), "fog": Color("#383123"), "sky": Color("#5C5860"), "lift": 1.1},
+	"cove": {"ground": Color("#575E59"), "shade": Color("#1E2628"), "stone": Color("#74787C"), "accent": Color("#A9C4EA"), "fog": Color("#38414C"), "sky": Color("#697486"), "lift": 1.15},
+	"edge": {"ground": Color("#423E49"), "shade": Color("#19181D"), "stone": Color("#3F4047"), "accent": Color("#FFB347"), "fog": Color("#3A3842"), "sky": Color("#525462"), "lift": 0.9},
+	"nab": {"ground": Color("#4C5440"), "shade": Color("#202420"), "stone": Color("#6A6E6C"), "accent": Color("#B4C86A"), "fog": Color("#343D3C"), "sky": Color("#647282"), "lift": 1.15},
 }
 ## Cinderlight inside the Ashgrave: each tier is the pyre seen through something. stone, the tier's own light, smoke, and
 ## the flat light in the air. Tier 4 stands open under the lit cloud.
@@ -67,6 +77,14 @@ const CEL := {
 	"quarry": {"ground": Color("#76829B"), "shade": Color("#2F5A48"), "stone": Color("#69768F"), "fog": Color("#8B9FC2"), "top": Color("#2B3A6B"), "cloud": Color("#DDE3EA"), "glow": 0.8},
 	"ruins": {"ground": Color("#64786F"), "shade": Color("#2A4F48"), "stone": Color("#7C89A3"), "fog": Color("#7F8FB5"), "top": Color("#2A2F62"), "cloud": Color("#C3CBE0"), "glow": 0.8},
 	"ashlands": {"ground": Color("#5A5478"), "shade": Color("#231D42"), "stone": Color("#463F6B"), "fog": Color("#5B4C86"), "top": Color("#1D1740"), "cloud": Color("#8C6BC8"), "glow": 1.3},
+	"spa": {"ground": Color("#B9B096"), "shade": Color("#2F5A48"), "stone": Color("#6F7C96"), "fog": Color("#7F95BD"), "top": Color("#2B3A6B"), "cloud": Color("#DDE3EA"), "glow": 0.8},
+	"dale": {"ground": Color("#5E9156"), "shade": Color("#2F7048"), "stone": Color("#69768F"), "fog": Color("#93B0C2"), "top": Color("#34477C"), "cloud": Color("#EFE7D2"), "glow": 0.6},
+	"moor": {"ground": Color("#7A5E86"), "shade": Color("#43654C"), "stone": Color("#69768F"), "fog": Color("#8F8AA8"), "top": Color("#2C3557"), "cloud": Color("#EFE7D2"), "glow": 0.6},
+	"strid": {"ground": Color("#43654C"), "shade": Color("#23443E"), "stone": Color("#69768F"), "fog": Color("#849EA0"), "top": Color("#2C3557"), "cloud": Color("#EFE7D2"), "glow": 0.6},
+	"brim": {"ground": Color("#9C8146"), "shade": Color("#43654C"), "stone": Color("#69768F"), "fog": Color("#B3A584"), "top": Color("#2C3557"), "cloud": Color("#EFE7D2"), "glow": 0.7},
+	"cove": {"ground": Color("#AFC0AC"), "shade": Color("#3D6658"), "stone": Color("#C9CBC2"), "fog": Color("#AEBCCD"), "top": Color("#3A466C"), "cloud": Color("#EFE7D2"), "glow": 0.7},
+	"edge": {"ground": Color("#6E5E7E"), "shade": Color("#2E3A46"), "stone": Color("#4C5060"), "fog": Color("#8E8C98"), "top": Color("#2C3048"), "cloud": Color("#C9C8D2"), "glow": 0.6},
+	"nab": {"ground": Color("#7C9A4E"), "shade": Color("#356650"), "stone": Color("#BFC2BA"), "fog": Color("#A2B9CC"), "top": Color("#37497A"), "cloud": Color("#EFE7D2"), "glow": 0.6},
 }
 ## Kit keys with a colour of their own in the cel look: paper-pale walls between indigo timber, under indigo tiles.
 const CEL_KIT := {"plaster": Color("#DDD3BA"), "wood": Color("#232A47"), "thatch": Color("#3B4A78"), "bark_solo": Color("#2A2F45"),
@@ -94,9 +112,12 @@ static var _cel := false
 static var _id := ""
 static var _nodes := {}
 static var _a_fog := Color("#302D29")
+## The far land under the horizon, where the built ground ends: the region's ground, a little into its air (SKY_CEL).
+static var _a_below := Color("#5F7F52")
 static var _a_sky := Color("#4C4E56")
 static var _a_lift := 1.0
 static var _a_first := true
+static var _a_mist := 0.0
 static var _focus := 0.0
 static var _touch := -1
 static var _hand := -1
@@ -172,6 +193,39 @@ static func touch() -> bool:
 	return _touch == 1
 
 
+## ---- The gamepad (desk_pad.gd, the desktop build): its buttons reach the HUDs as keys, marked as coming from PAD_DEVICE,
+## and while it is the last thing used the prompts name its buttons.
+const PAD_DEVICE := 44
+const PAD_KEYS := {"E": "X", "SPACE": "A", "SHIFT": "B", "I": "Y", "M": "LB", "K": "RB", "J": "L3", "B": "R3", "X": "LT", "C": "D-pad up", "H": "D-pad left",
+	"T": "D-pad right", "N": "D-pad down", "ESC": "B", "WASD": "Left stick"}
+static var _pad := false
+static var _pad_at := -10000
+static var pad_to := Vector2.INF  # where the pad last put the mouse cursor
+
+
+static func pad() -> bool:
+	return _pad
+
+
+static func pad_used() -> void:
+	_pad = true
+	_pad_at = Time.get_ticks_msec()
+	if _held.is_empty():
+		_touch = 0
+
+
+## The name of a key, or of the pad's button for it.
+static func key(k: String) -> String:
+	return PAD_KEYS.get(k, k) if _pad else k
+
+
+## Words with their keys in braces: "Press {C} to found a clan".
+static func keyed(text: String) -> String:
+	for k: String in PAD_KEYS:
+		text = text.replace("{%s}" % k, key(k))
+	return text
+
+
 ## Every input event, from the HUDs' _input (before they act on it, so a first touch already lands on the thumb layout).
 ## A real touch turns the thumb controls on. A key press or the mouse moving turns them off, but not while a finger is
 ## down nor in the second after a touch (a browser may follow a touch with mouse events of its own). A mouse button
@@ -180,6 +234,15 @@ static func touch() -> bool:
 static func saw(event: InputEvent) -> void:
 	if event.device == InputEvent.DEVICE_ID_EMULATION:
 		return
+	if event.device == PAD_DEVICE:
+		pad_used()
+		return
+	# The pad moves the mouse cursor too, and the engine reports that as the mouse's own a moment later (after a slow frame,
+	# later than any set time): told by its place.
+	if _pad and event is InputEventMouseMotion and event.position.distance_to(pad_to) < 3.0:
+		return
+	if event is InputEventKey or event is InputEventScreenTouch or event is InputEventMouse and Time.get_ticks_msec() - _pad_at > 400:
+		_pad = false
 	if event is InputEventScreenTouch:
 		if event.pressed:
 			_held[event.index] = true
@@ -200,6 +263,8 @@ static func saw(event: InputEvent) -> void:
 static func tap(text: String) -> String:
 	if touch():
 		return text
+	if _pad:
+		return text.replace("Tap outside to close", "B closes").replace("Tap to close", "B closes").replace("TAP TO", "PRESS A TO").replace("Tap to", "Press A to").replace("Tap", "Pick").replace(" tap ", " pick ")
 	return text.replace("TAP", "CLICK").replace("Tap", "Click").replace(" tap ", " click ")
 
 
@@ -494,12 +559,13 @@ static func _env_cel(e: Environment, sun: DirectionalLight3D, ow: Node3D, tdir: 
 	# BOOOKINESS: a booky region's air is dim and violet, as if haunted; a calm one's light and clear.
 	var h := Land.heal(b) if Land.HEAL.has(b) else 0.5
 	var smoke := Color("#4B4680")
-	if not lean():
+	if not lean() and Run.Quality.addon():
 		if _land_art == null:
 			_land_art = load("res://scripts/overworld_dress.gd")
 		smoke = _land_art.SMOKE.get(b, smoke)
 	_a_fog = _a_fog.lerp(_booky(pal.fog, b, smoke, 0.45, Color("#C4D6EC"), 0.4), kk)
 	_a_sky = _a_sky.lerp(_booky(pal.top, b, Color("#17123A"), 0.5, Color("#4A6FB0"), 0.35), kk)
+	_a_below = _a_below.lerp((pal.ground as Color).lerp(_a_fog, 0.22), kk)
 	_a_lift = lerpf(_a_lift, float(pal.glow) * (1.5 - h), kk)
 	sun.light_color = Color.WHITE
 	_key_at(sun, ow.get_viewport().get_camera_3d())
@@ -508,8 +574,18 @@ static func _env_cel(e: Environment, sun: DirectionalLight3D, ow: Node3D, tdir: 
 	e.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	e.fog_light_color = _a_fog
 	e.fog_density = lerpf(0.008, 0.0025, h) if Land.HEAL.has(b) else 0.0042
-	e.fog_sky_affect = 0.0
-	return {"top": _a_sky, "horizon": _a_fog, "glow": Mats.CEL_SPIRIT, "moon_dir": MOON_DIR, "moon_on": 1.0, "glow_dir": (tdir + Vector3(0, 0.16, 0)).normalized(),
+	if b == "moor":
+		e.fog_density = maxf(e.fog_density, 0.006)  # the moor stays misty however calm it gets
+	if b == "strid":
+		e.fog_density = maxf(e.fog_density, 0.006)  # river mist off the Wharr
+	if b == "edge" or _a_mist > 0.001:
+		# The Wuthering (docs/HOWARTH.md): thick on the moor of Howarth Edge, drawn back where a lantern is lit.
+		var deep: bool = b == "edge" and not Land.edge_lit(Vector2(ow.hero_pos.x, ow.hero_pos.z), Run.data.get("edge_lamps", []))
+		_a_mist = lerpf(_a_mist, 0.065 if deep else (0.011 if b == "edge" else 0.0), 0.03)
+		e.fog_density = maxf(e.fog_density, _a_mist)
+	# In the thick of it the sky goes too: nothing to steer by but the lanterns.
+	e.fog_sky_affect = clampf((_a_mist - 0.011) * 24.0, 0.0, 0.92)
+	return {"top": _a_sky, "horizon": _a_fog, "below": _a_below, "glow": Mats.CEL_SPIRIT, "moon_dir": MOON_DIR, "moon_on": 1.0, "glow_dir": (tdir + Vector3(0, 0.16, 0)).normalized(),
 		"glow_power": 10.0, "glow_amount": _a_lift * (0.3 + 0.9 * pow(near, 1.5)), "cloud_amount": 0.85,
 		"cloud": _booky(pal.cloud, b, Color("#5B4A8C"), 0.5, Color("#F2F5FA"), 0.6)}
 
@@ -529,6 +605,20 @@ const SKY_ART := {
 	"marsh": {"file": "sky_marsh", "top": Color("#5B5A59"), "h": 0.5},
 	"quarry": {"file": "sky_quarry", "top": Color("#A09F9D"), "h": 0.5},
 	"ruins": {"file": "sky_ruins", "top": Color("#807F7B"), "h": 0.5},
+	# The east land has no paintings of its own: it borrows.
+	"spa": {"file": "sky_village", "top": Color("#6E6E6D"), "h": 0.5},
+	"dale": {"file": "sky_meadow", "top": Color("#B6B5B2"), "h": 0.5},
+	"moor": {"file": "sky_marsh", "top": Color("#5B5A59"), "h": 0.5},
+	"strid": {"file": "sky_ruins", "top": Color("#807F7B"), "h": 0.5},
+	"brim": {"file": "sky_meadow", "top": Color("#B6B5B2"), "h": 0.5},  # Wharrdale's, next door: no third painting in memory
+	"cove": {"file": "sky_meadow", "top": Color("#B6B5B2"), "h": 0.5},  # the same painting as Wharrdale's and Brimstone's
+	"edge": {"file": "sky_marsh", "top": Color("#5B5A59"), "h": 0.5},  # the moor's own: it runs on south
+	"nab": {"file": "sky_meadow", "top": Color("#B6B5B2"), "h": 0.5},  # Brimstone's, next door
+}
+## Paintings the desktop tier alone has (it is where Run.Quality.land() is true): a phone keeps the borrowed one above,
+## which its neighbour has loaded already, so a third 8 MB texture never stands at a border (tools/sky_ninja.py).
+const SKY_DESK := {
+	"strid": {"file": "sky_strid", "top": Color("#6E6E6D"), "h": 0.5},
 }
 const SKY_STREAM := "art/"
 ## Where the moon stands: over the north-west, beside the tower as the road from town sees it.
@@ -579,6 +669,8 @@ static func _sky_art(sky: Node, biome: String, p: Dictionary) -> void:
 	var dt := clampf(float(now - _sky_tick), 0.0, 100.0) if _sky_tick > 0 else 0.0
 	_sky_tick = now
 	var row: Dictionary = {} if lean() else SKY_ART.get(biome, {})
+	if SKY_DESK.has(biome) and Run.Quality.land():
+		row = SKY_DESK[biome]
 	var want: String = row.get("file", "")
 	if want != _sky_cand:
 		_sky_cand = want
@@ -811,7 +903,7 @@ static func ground_high() -> ShaderMaterial:
 ## The cel look's ground on the desktop tier (Full and High): tones, road edges and ink marks drawn by Mats.CELINK.
 ## The phone tier keeps the flat ground. `--flatground` turns it off (before pictures).
 static func ground_inked() -> bool:
-	return _cel and Run.quality_allows("textures") and not "--flatground" in OS.get_cmdline_user_args()
+	return _cel and Run.quality_allows("textures") and Run.Quality.addon() and not "--flatground" in OS.get_cmdline_user_args()
 
 
 static func ground_ink() -> ShaderMaterial:
@@ -851,7 +943,7 @@ static func hull_prop() -> ShaderMaterial:
 
 ## The figures' contour (inverted hull) in the cel look: about 2% of a figure's height on screen. `sway` for a cloak.
 static func hull(sway := 0.0) -> ShaderMaterial:
-	return Mats.shaded("celhull", {"width": 0.034, "far_k": 3.5, "sway": sway}, "look|hull|%.1f" % sway)
+	return Mats.shaded("fighull", {"width": 0.022, "far_k": 3.5, "sway": sway}, "look|hull|%.1f" % sway)
 
 
 # ---------------------------------------------------------------- ambient effects (the land)
@@ -926,7 +1018,6 @@ static func _beacon() -> Node3D:
 	return n
 
 
-## Ash in the air, everywhere: dark flakes and sparks (Cinderlight), flecks of ink (Ash Ledger), pale slow ash (Hearth and Hoar).
 ## What drifts in the air of the cel look: two leaf or petal colours and, one in eight, a mote of light. "" is indoors.
 const AIR := {
 	"": ["#EFE7D2", "#8FA3C4", "#3FE0B0"],
@@ -937,11 +1028,22 @@ const AIR := {
 	"quarry": ["#8DB56A", "#EFE7D2", "#EFE7D2"],
 	"ruins": ["#EFE7D2", "#8FA3C4", "#3FE0B0"],
 	"ashlands": ["#8C6BC8", "#463F6B", "#3FE0B0"],
+	"spa": ["#EFE7D2", "#D23A2A", "#FFB347"],
+	"dale": ["#EFE7D2", "#8DB56A", "#8DB56A"],
+	"moor": ["#7A5E86", "#EFE7D2", "#69768F"],
+	"strid": ["#5F8F5A", "#43654C", "#EFE7D2"],
+	"brim": ["#D9A441", "#EFE7D2", "#FFB347"],
+	"cove": ["#EFE7D2", "#AEBCCD", "#DDE8FF"],
+	"edge": ["#7A5E86", "#C9C8D2", "#69768F"],
+	"nab": ["#EFE7D2", "#8DB56A", "#DDE8FF"],
 }
 
 
 static func _air(biome: String) -> Gradient:
-	var row: Array = AIR.get(biome, AIR[""])
+	var row: Array = AIR.get(biome, AIR[""]).duplicate()
+	if Land.HEAL.has(biome):  # BOOOKINESS: flecks of ink where it is booky, blossom where it is calm
+		var h := Land.heal(biome)
+		row[0] = "#1C1638" if h <= 0.0 else "#E8C4CC" if h > 0.6 else row[0]
 	var g := Gradient.new()
 	g.interpolation_mode = Gradient.GRADIENT_INTERPOLATE_CONSTANT
 	g.offsets = PackedFloat32Array([0.0, 0.5, 0.875])
@@ -949,6 +1051,19 @@ static func _air(biome: String) -> Gradient:
 	return g
 
 
+## A leaf: two bowed sides meeting in a tip and a stalk end.
+static func _leaf(m: Material) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in 8:
+		for a: float in [-1.0, i / 8.0, (i + 1) / 8.0]:  # -1: the middle of the fan
+			var t := absf(a) * TAU
+			st.add_vertex(Vector3.ZERO if a < 0.0 else Vector3(-cos(t) * 0.045, -sin(t) * absf(sin(t * 0.5)) * 0.024, 0))
+	st.set_material(m)
+	return st.commit()
+
+
+## Ash in the air, everywhere: dark flakes and sparks (Cinderlight), flecks of ink (Ash Ledger), pale slow ash (Hearth and Hoar).
 static func _ash(_ow: Node3D) -> CPUParticles3D:
 	var p := CPUParticles3D.new()
 	p.amount = {"a": 220, "b": 70, "c": 260} [id()]
@@ -977,7 +1092,13 @@ static func _ash(_ow: Node3D) -> CPUParticles3D:
 		p.color_initial_ramp = _air("")
 		p.amount = 60 if lean() else 130
 		mp["albedo_color"] = Color.WHITE
-		q.size = Vector2(0.075, 0.04)
+		# None is drawn close to the camera, where one would be a slab across the view.
+		mp.merge({"cull_mode": BaseMaterial3D.CULL_DISABLED, "distance_fade_mode": BaseMaterial3D.DISTANCE_FADE_PIXEL_ALPHA, "distance_fade_min_distance": 3.0, "distance_fade_max_distance": 6.0})
+		p.scale_amount_min = 1.0
+		p.scale_amount_max = 2.4
+		p.angle_max = 360.0
+		p.angular_velocity_min = -70.0
+		p.angular_velocity_max = 70.0
 	elif id() == "a":
 		# One flake in six is a live spark.
 		mp["vertex_color_use_as_albedo"] = true
@@ -990,7 +1111,7 @@ static func _ash(_ow: Node3D) -> CPUParticles3D:
 		p.color_initial_ramp = g
 		mp["albedo_color"] = Color.WHITE
 	q.material = Mats.std(mp)
-	p.mesh = q
+	p.mesh = _leaf(q.material) if _cel else q
 	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_nodes["ash"] = p
 	return p
@@ -1006,8 +1127,9 @@ static func tick(ow: Node3D) -> void:
 		pass_q.visible = high()  # the level was changed on the QUALITY screen
 	var ash: CPUParticles3D = _nodes.get("ash")
 	if ash != null and is_instance_valid(ash) and cam != null:
-		if _cel and ash.get_meta("air", "") != ow._biome:
-			ash.set_meta("air", ow._biome)
+		var air := "%s%d" % [ow._biome, Land.booky.get(ow._biome, 0)]
+		if _cel and ash.get_meta("air", "") != air:
+			ash.set_meta("air", air)
 			ash.color_initial_ramp = _air(ow._biome)
 		cam.far = maxf(cam.far, 520.0)  # the pyre's column is seen from the far end of the land
 		var f: Vector3 = -cam.global_transform.basis.z
@@ -1348,7 +1470,7 @@ static func _indoors_cel(scene: Node3D, cam: Node3D, env: Environment, open_sky:
 		env.fog_density = minf(env.fog_density, 0.008)
 		if env.sky != null:
 			var top: Color = env.sky.sky_material.get("sky_top_color") if env.sky.sky_material is ProceduralSkyMaterial else Mats.CEL_INK
-			env.sky.sky_material = Mats.shaded("sky", {"top": top, "horizon": env.fog_light_color, "glow": Mats.CEL_SPIRIT, "moon_on": 0.0,
+			env.sky.sky_material = Mats.shaded("sky", {"top": top, "horizon": env.fog_light_color, "below": env.fog_light_color, "glow": Mats.CEL_SPIRIT, "moon_on": 0.0,
 				"glow_dir": Vector3(0.0, 0.5, -1.0).normalized(), "glow_power": 5.0, "glow_amount": 1.0 if open_sky else 0.4,
 				"cloud": Mats.CEL_DEEP, "cloud_amount": 0.8 if open_sky else 0.0})
 	if key != null:

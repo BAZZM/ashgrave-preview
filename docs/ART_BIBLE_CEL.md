@@ -31,7 +31,7 @@ palette, light and line. The shading itself is made in the material library:
 | Shading of every standard material | `Mats._cel_std`, `Mats.cel_color`, `Mats.cel_grey` |
 | The figures (rigs) | `Mats.CINDER_CEL` (chosen for the program `cinder`); `RigLooks.cinder` adds `rim`, `RigVisual` sets `rim_c` and the hull |
 | Sky, column | `Mats.SKY_CEL`, `Mats.BEACON_CEL` |
-| Ink line | `Mats.CELHULL`; `Look.hull`, `Look.hull_prop`, `Look._ink`, `Look._inkable` |
+| Ink line | figures `Mats.FIGHULL` with `ink_line.gd`, the rest `Mats.CELHULL`; `Look.hull`, `Look.hull_prop`, `Look._ink`, `Look._inkable` |
 | Region and tier palettes | `Look.CEL`, `Look.CEL_KIT`, `Look.CEL_TIERS`, `Look._tint_cel`, `Look.theme`, `Look.arena_theme` |
 | Light, fog, sky values | `Look._env_cel` (land), `Look._indoors_cel` (tower, arena), `Look._key_at` |
 | Ash | `Look._ash` (cel branch) |
@@ -344,5 +344,57 @@ new download. A moon with one hard ring stands in the north-west (`MOON_DIR`), d
 **Figures.** The heir's rim is moonlight and the counter-light on drawn figures is pale blue. Their own colours, weapons
 and icons are unchanged.
 
-Not done: buildings' shapes (tiled eaves, lanterns), gibbets, graves and dead trees, foes, icons, cutscene and title
-paintings, names and story.
+**Town** (desktop tier, `overworld_cel_town.gd`). Every house, the church and the warehouses have a curved tiled roof
+(`baked("tiles")`: dark ribs, a pale line of tile ends, lifted eaves, a ridge that turns up at both ends); gate and keep
+towers have four-sided caps, and two timbered storeys rise out of the keep. The roof stays close to the straight slope a
+body stands on. Doors have a curtain or a paper lantern; banners carry a crest, one brushed ring that is not closed and
+one stroke. These meshes hold their colours in their vertices and share `Kit.baked_mat`. The phone keeps its plain
+houses in the new colours.
+
+**Props** (`overworld_dress.gd`). Gibbets became waymarks with paper charms and a lantern, gravestones stone lanterns
+(`toro`), crosses charm posts; lantern strings hang over the market. Two bare trees in three are bonsai pines (`pads`).
+
+**Homes and forts.** `piece(key)` gives overworld_build.gd a finer mesh for a box of the same size: tiles for `thatch` and
+`tile`, a crest for `cloth_red`, and a clan's own mark for `crest_fox`, `crest_helm`, `crest_reed` and `crest_crow`.
+
+**Title.** The name is painted straight on the view, paper with an ink edge over one vermilion stroke, and the camera
+stands low so the town, keep, moon and tower fill the screen. The old paper strip is no longer loaded in this look. The
+loading picture is made by `tools/make_splash.py` from a painting of the town.
+
+Not done: foes, icons, cutscene paintings, menus (a separate change), names and story.
+
+**Clean shapes, for every figure** (23 Dec, the owner: "always diamonds and hovering bits of outline ... make sure all
+are the same"):
+
+- **One closed ink line.** `ink_line.gd` gives every place on a figure one direction to be pushed in, across all its
+  colours, and pushes an open rim (a hem, a scarf, a paper charm) outward from the sheet. A dressed figure's line is a
+  mesh of its own (`MJInk`, made in `mj_figure.gd` `_merge`), one draw for the whole figure; gear in the hand carries the
+  directions in CUSTOM0. `Mats.FIGHULL` pushes across the picture only and sets the line behind the figure. Tangents do
+  not work for this: on the web renderer a skinned mesh's tangents reach a shader as one value a bone.
+- **Quiet colours, one accent (owner, 23 Dec).** Ink, indigo, slate, bone and earth carry a figure; one accent takes about a
+  tenth of it. The table is `DYES` in `tools/tailor_cast.py`.
+- **Smooth, not boxy (owner, 23 Dec).** Every piece is rounded as it is saved (`tools/tailor_round.py`), and chipped stone and
+  bone have their dents ironed out (`IRON`). Gravemaul (`guardian3`) is the standard for new parts: real samurai armour
+  drawn in Blender as plain meshes (`tools/parts/oni/`), given bones and build shapes by `tools/tailor_import.py`. Look at a
+  new figure moving as well as standing (`--proof-move=walk|run|fight`).
+- **Nothing hovers.** What a figure carries hangs from, or is pegged to, something on the body.
+- **No diamonds.** Gems, studs, buckles and beads are round: `Cut.stone()` draws them all.
+- **Whole cloth.** No torn hems, holes or patches: `tailor_ninja.WEAR` swaps those pieces for the plain ones, and
+  `tailor_modular.mend()` weaves the heir's cloaks as one sheet. New clothes start from the `civ` pieces.
+- **Chest gear lies on the clothes.** Plates, chains, straps and brooches were drawn up to 160 mm in front of the body and
+  hung in the air when a figure bent. `Gear.save()` in `tools/tailor_gear.py` now presses them onto the torso and neck
+  pieces named in `Gear.over`, for the body at rest and for each build shape. Give new chest gear its `over`.
+- No pale rim light on figures: beside the ink it broke into dashes.
+
+**Foes** (first four, 23 Dec; `tools/tailor_ninja.py`, written into the pieces by `tools/tailor_cast.py`). A foe says what it
+does by its outline first, then its colour, and matches the roles of a group fight:
+
+| Role | Outline | Colour | Now |
+| --- | --- | --- | --- |
+| Striker | close cowl, half mask, brow plate, long headband tails | dark indigo, vermilion scarf and tails | `bandit` |
+| Archer | antlers over a painted deer mask, bow, a fan of arrows above the shoulder | ochre cloth, pine cape (all pine vanished in the forest) | `poacher` |
+| Hexer | tall lacquer hat, paper charms round the brim and pegged on a wooden hoop carried on the back | plum, jade marks | `hexer` |
+| Healer | round domed straw hat, a ring of big prayer beads | pale robes, one jade bead in six, scarf and shawl by region | `mender`, `herbalist`, `chanter`, `bonesetter`, `sutra`, `tender` (foes come with the group fights) |
+| Thrall | wide straw hat, one charm over the face: the charm commands it | straw and indigo, grey skin | `thrall` |
+
+Vermilion on a foe's body belongs to strikers. Jade is magic only.

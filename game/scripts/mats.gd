@@ -37,6 +37,7 @@ static func code(name: String) -> String:
 		"hoar": return HOAR
 		"sky": return SKY
 		"veil": return VEIL
+		"wash": return WASH
 		"beacon": return BEACON
 		"banner": return BANNER
 		"cloth": return CLOTH
@@ -44,10 +45,14 @@ static func code(name: String) -> String:
 		"tree": return _tree_code()
 		"treecard": return _treecard_code()
 		"celhull": return CELHULL
+		"fighull": return FIGHULL
 		"inkscreen": return INKSCREEN
 		"celground": return CELGROUND
 		"celink": return load("res://scripts/ground_ink.gd").CELINK  # desktop tier only: its source is not held on a phone
 		"verge": return load("res://scripts/overworld_dress.gd").VERGE
+		"healground": return load("res://land/heal.gd").GROUND
+		"foeshade": return load("res://land/heal.gd").FOE_SHADE
+		"foemask": return load("res://land/heal.gd").FOE_MASK
 		"mjcel": return MJCEL
 		"fxcard": return FXCARD
 		"fxdot": return FXDOT
@@ -71,6 +76,24 @@ static func code(name: String) -> String:
 		return _banner_code(t)
 	push_error("Mats: no shader called " + name)
 	return ""
+
+
+## Let go of the shared materials named under `prefix` that nothing wears now; asked for again, they are made again. A named
+## material stands here under its own key as well (std, shaded), so both entries go.
+static func shed(prefix: String) -> void:
+	var names := {}  # object id -> its keys
+	for k: String in _mats:
+		if _mats[k] != null:
+			var id: int = _mats[k].get_instance_id()
+			if not names.has(id):
+				names[id] = []
+			names[id].append(k)
+	for keys: Array in names.values():
+		if keys.any(func(k: String) -> bool: return k.begins_with(prefix)):
+			var m: Material = _mats[keys[0]]
+			if m.get_reference_count() <= keys.size() + 1:  # the entries' own and `m`
+				for k: String in keys:
+					_mats.erase(k)
 
 
 # ---------------------------------------------------------------- own materials (one object per call)
@@ -436,6 +459,15 @@ void sky() {
 }
 """
 
+
+## The phone tier's grey wash over the picture (overworld_drain.gd): a quad laid on the screen in the 3D pass, last of all.
+## Not a canvas layer: one more of those costs 1 MB of video.
+const WASH := """shader_type spatial;
+render_mode unshaded, depth_test_disabled, depth_draw_never, cull_disabled, fog_disabled, shadows_disabled;
+uniform vec4 col : source_color = vec4(0.0);
+void vertex() { POSITION = vec4(VERTEX.xy * 2.0, 1.0, 1.0); }
+void fragment() { ALBEDO = col.rgb; ALPHA = col.a; }
+"""
 
 ## The frame's edge, darkened (a canvas item multiplied over the scene; it reads nothing from the screen).
 const VEIL := """
@@ -1039,10 +1071,6 @@ void fragment() {
 		col = min(c * (1.0 + 0.35 * glow), vec3(1.0));
 	} else {
 		col *= grade;
-		// A thin moonlit counter-light on the shadow edge, inside the black line.
-		// Leave eyes, hair ink and level-coloured ember surfaces alone.
-		float edge = smoothstep(0.73, 0.83, n.x) * (1.0 - smoothstep(0.16, 0.29, abs(n.z)));
-		col = mix(col, vec3(0.66, 0.78, 1.0), edge * step(0.07, l) * 0.74);
 	}
 	ALBEDO = mix(col, flash.rgb, flash.a);
 }
@@ -1127,6 +1155,7 @@ uniform float width = 0.03;
 uniform float far_k = 4.0;
 uniform float sway = 0.0;
 uniform float radial = 0.0;
+uniform float near = 0.0;  // not drawn closer than this
 void vertex() {
 	if (sway > 0.0) {
 		float w = clamp((0.3 - VERTEX.y) * 0.85, 0.0, 1.0);
@@ -1155,6 +1184,45 @@ void vertex() {
 	}
 }
 void fragment() {
+	if (length(VERTEX) < near) {
+		discard;
+	}
+	ALBEDO = ink;
+}
+"""
+
+
+## A figure's ink line (Look.hull): the figure again, pushed out by `width` as above, along ink_line.gd's directions, and
+## set back from the camera by a little more than that. Both faces are drawn: what shows is the figure's fattened shape
+## behind the figure, so the line has no holes, and it draws inside a figure only where one part stands clear of another
+## (an arm across the chest). The directions are in CUSTOM0, or are the normals. It writes no depth, or every line would
+## be drawn once more for the shadows.
+const FIGHULL := """
+shader_type spatial;
+render_mode unshaded, skip_vertex_transform, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
+uniform vec3 ink : source_color = vec3(0.0510, 0.0588, 0.1020);
+uniform float width = 0.03;
+uniform float far_k = 4.0;
+uniform float sway = 0.0;
+void vertex() {
+	if (sway > 0.0) {
+		float w = clamp((0.3 - VERTEX.y) * 0.85, 0.0, 1.0);
+		w *= w;
+		VERTEX.z -= (0.5 + 0.5 * sin(TIME * 1.7 + VERTEX.x * 3.0)) * 0.12 * w * sway;
+		VERTEX.x += sin(TIME * 1.3 + VERTEX.y * 4.0) * 0.035 * w * sway;
+	}
+	float solid = step(0.25, dot(CUSTOM0.xyz, CUSTOM0.xyz));
+	vec3 dir = solid > 0.5 ? CUSTOM0.xyz : NORMAL;
+	VERTEX = (MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	dir = normalize(mat3(MODELVIEW_MATRIX) * dir);
+	float d = length(VERTEX);
+	vec3 ray = VERTEX / max(d, 0.001);
+	float k = width * clamp(d * 0.15, 1.0, far_k);
+	// Outward across the picture only, never towards the eye, then a little back: the fatter copy stays behind the figure.
+	// Gear goes further back: a blade seen edge on would else be inked over.
+	VERTEX += ((dir - ray * dot(dir, ray)) + ray * mix(1.8, 6.0, solid)) * k;
+}
+void fragment() {
 	ALBEDO = ink;
 }
 """
@@ -1166,6 +1234,9 @@ const SKY_CEL := """
 shader_type sky;
 uniform vec3 top : source_color = vec3(0.1);
 uniform vec3 horizon : source_color = vec3(0.3);
+// Under the horizon, where a high place sees past the built ground: far land in the region's ground colour, going off
+// into the air in two hard steps (24 Dec 2026: it was one flat slab of `horizon`, "the land ends in a grey slab").
+uniform vec3 below : source_color = vec3(0.3);
 uniform vec3 glow : source_color = vec3(1.0, 0.4, 0.1);
 uniform vec3 glow_dir = vec3(0.0, 0.25, -1.0);
 uniform float glow_power = 6.0;
@@ -1230,7 +1301,10 @@ void sky() {
 		c = mix(c, art, pano_on);
 	}
 	if (d.y < 0.0) {
-		c = horizon;
+		float w = 0.012 * sin(atan(d.x, d.z) * 9.0) + 0.007 * sin(atan(d.x, d.z) * 23.0 + 1.7);
+		vec3 far = mix(c, below, 0.45);
+		c = mix(far, mix(far, below, 0.6), step(0.035 + w, -d.y));
+		c = mix(c, below, step(0.1 + w * 1.6, -d.y));
 	}
 	COLOR = c;
 }

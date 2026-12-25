@@ -8,11 +8,11 @@ extends RefCounted
 const SLICES := ["BUILD", "SWAP", "UNDO", "TAKE"]
 const SWAPS := ["wall", "stone", "door", "fence"]
 ## On a stretch of the clan's own wall SWAP is RAISE, and these are its choices (clan.gd TIERS, then mending).
-const RAISES := ["timber", "stone", "mend"]
+const RAISES := ["timber", "stone", "iron", "mend"]
 const R := 236.0  # the outer edge, in the HUD's 1280x720
 const HUB := 0.27  # of R: inside it nothing is chosen
 const RING := 0.6  # of R: beyond it a slice's own choices are
-const FAN := {"BUILD": 0.37, "SWAP": 0.42}  # radians a choice takes
+const FAN := {"BUILD": 0.37, "SWAP": 0.42, "TAKE": 0.42}  # radians a choice takes
 const TAP_MS := 220
 const SEAL := 43.0  # how big a slice's round seal is
 const SLIP := 32.0  # and one of its choices
@@ -31,6 +31,7 @@ var choice := -1
 var target := -1
 ## The stretch of the clan's wall it was opened on (its index in the builder's camp), or -1.
 var stretch := -1
+var _aimed: Array = []  # the piece itself: in the shared war others build meanwhile
 var _by_tap := false
 var _since := 0
 var _rest := true
@@ -41,7 +42,18 @@ func _init(builder: RefCounted) -> void:
 
 
 func kids(i: int) -> Array:
-	return b.ORDER if i == 0 else (SWAPS if stretch < 0 else RAISES) if i == 1 else []
+	if i == 0:
+		return b.order() + range(_plans())  # the clan's plans after the pieces
+	if i == 3:
+		# A plain flick left still takes; keeping a plan is below it, and nothing is above.
+		return ["plan", "take", ""] if target >= 0 and b.ow.clan != null and b.ow.clan.has() else []
+	if i == 1 and stretch < 0 and b.hurt(target):
+		return ["mend"]
+	return (SWAPS if stretch < 0 else RAISES) if i == 1 else []
+
+
+func _plans() -> int:
+	return b.ow.clan.plans.count() if b.ow.clan != null else 0
 
 
 ## Open round `pos`, moved in from the screen's edges. tap: whether a quick press and release turns building on or off.
@@ -58,6 +70,12 @@ func open(pos: Vector2, size: Vector2, tap: bool) -> void:
 	stretch = b.pointed_camp()
 	if stretch >= 0:
 		target = -1
+	_aimed = Run.data.builds[target] if target >= 0 else []
+
+
+func _aim() -> void:
+	if target >= 0 and (target >= Run.data.builds.size() or Run.data.builds[target] != _aimed):
+		target = (Run.data.builds as Array).find(_aimed)
 
 
 ## The mouse is at `pos`.
@@ -105,21 +123,24 @@ func close() -> void:
 	if not on:
 		return
 	on = false
+	_aim()
 	if slice < 0:
 		if _by_tap and Time.get_ticks_msec() - _since < TAP_MS:
 			b.toggle()
 		return
 	match SLICES[slice]:
 		"BUILD":
-			if choice >= 0:
-				b.choose(b.ORDER[choice])
+			if choice >= b.order().size():
+				b.choose_plan(choice - b.order().size())
+			elif choice >= 0:
+				b.choose(b.order()[choice])
 		"SWAP":
 			if choice >= 0:
-				b.tell(b.swap(target, SWAPS[choice]) if stretch < 0 else b.ow.clan.raise_one(b.camp[stretch], choice))
+				b.tell(b.ow.clan.harm.mend(target) if stretch < 0 and b.hurt(target) else b.swap(target, SWAPS[choice]) if stretch < 0 else b.ow.clan.raise_one(b.camp[stretch], choice))
 		"UNDO":
 			b.tell(b.undo())
 		"TAKE":
-			b.tell(b.take(target) if target >= 0 else "The camp comes with the land" if stretch >= 0 else "Point at something you built to take it down")
+			b.tell(b.ow.clan.plans.keep(target) if choice == 0 and kids(3).size() > 0 else b.take(target) if target >= 0 else "The camp comes with the land" if stretch >= 0 else "Point at something you built to take it down")
 
 
 func cancel() -> void:
@@ -131,28 +152,41 @@ func draw(h: WorldHud) -> void:
 	# A quick tap shows no wheel.
 	if not on or (_by_tap and slice < 0 and Time.get_ticks_msec() - _since < TAP_MS):
 		return
+	_aim()
 	h.draw_rect(Rect2(Vector2.ZERO, h.size), Color(INK, 0.3))
 	_ring(h, R * 0.46)
 	for i in 4:
-		var idle: bool = (i == 1 and stretch < 0 and not b.can_swap(target)) or (i == 2 and not b.can_undo()) or (i == 3 and target < 0)
-		_seal(h, at + Vector2.from_angle(i * PI * 0.5 - PI * 0.5) * R * 0.46, SEAL, "RAISE" if i == 1 and stretch >= 0 else SLICES[i], 18, i == slice, idle)
+		var idle: bool = (i == 1 and stretch < 0 and not b.can_swap(target) and not b.hurt(target)) or (i == 2 and not b.can_undo()) or (i == 3 and target < 0)
+		_seal(h, at + Vector2.from_angle(i * PI * 0.5 - PI * 0.5) * R * 0.46, SEAL, "RAISE" if i == 1 and stretch >= 0 else "MEND" if i == 1 and b.hurt(target) else SLICES[i], 18, i == slice, idle)
 	if slice >= 0:
 		var list := kids(slice)
 		for j in list.size():
+			if list[j] is String and list[j] == "":
+				continue
 			var mid := slice * PI * 0.5 - PI * 0.5 + (j - (list.size() - 1) * 0.5) * float(FAN[SLICES[slice]])
 			var on_wall := slice == 1 and stretch >= 0
-			var can: bool = b.afford(list[j]) if slice == 0 else b.can_swap(target) if not on_wall else b.ow.clan.why_not_raise(b.camp[stretch], j) == ""
-			_seal(h, at + Vector2.from_angle(mid) * R * 0.86, SLIP, String(b.PIECES[list[j]].short) if not on_wall else String(list[j]).to_upper(), 14, j == choice, not can)
+			var is_plan := list[j] is int
+			var can: bool = is_plan or slice == 3 or b.afford(list[j]) if slice == 0 or slice == 3 else b.ow.clan.harm.why_not(target) == "" if slice == 1 and not on_wall and b.hurt(target) else b.can_swap(target) if not on_wall else b.ow.clan.why_not_raise(b.camp[stretch], j) == ""
+			_seal(h, at + Vector2.from_angle(mid) * R * 0.86, SLIP, "PLAN %d" % (list[j] + 1) if is_plan else String(b.PIECES[list[j]].short) if not on_wall and slice != 3 and list[j] != "mend" else String(list[j]).to_upper(), 14, j == choice, not can)
 	var top := ""
 	var sub := ""
-	if slice == 0 and choice >= 0:
-		top = b.PIECES[b.ORDER[choice]].label
-		sub = b.cost_text(b.ORDER[choice])
+	if slice == 0 and choice >= b.order().size():
+		var pl: Dictionary = b.ow.clan.state().plans[choice - b.order().size()]
+		top = "%d pieces" % pl.pieces.size()
+		sub = b.ow.clan.words(b.ow.clan.plans.bill(pl.pieces))
+	elif slice == 3 and choice == 0:
+		top = "Keep its plan"
+		sub = "%d pieces" % b.ow.clan.plans.joined(target).size()
+	elif slice == 0 and choice >= 0:
+		top = b.PIECES[b.order()[choice]].label
+		sub = b.cost_text(b.order()[choice])
 	elif stretch >= 0:
 		top = b.PIECES[b.camp[stretch][0]].label
 		sub = b.ow.clan.wall_text(b.camp[stretch], choice if slice == 1 else -1)
 	elif target >= 0:
 		top = b.PIECES[Run.data.builds[target][0]].label
+		if b.hurt(target):
+			sub = b.ow.clan.harm.text(target, slice == 1 and choice >= 0)
 	if top != "":
 		h._text(top, at + Vector2(0, 0 if sub != "" else 6), 16, PAPER, true, R * 0.5)
 	if sub != "":
