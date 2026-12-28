@@ -27,7 +27,7 @@ const SEA_PICS := [
 	["king", Vector3(645.6, 3.3, 264.6), Vector3(638.2, 2.5, 259.2), 54.0, Vector2(643, 259.2), 270.0],
 	["waves", Vector3(634.5, 5.4, 262.6), Vector3(652, 0.2, 258.0), 62.0, Vector2(643, 259.2), 270.0],
 	["barge", Vector3(672, 8.5, 179), Vector3(655, 2.5, 160), 58.0, Vector2(656, 163), 0.0],
-	["doreen", Vector3(658.2, 4.4, 170.5), Vector3(654.6, 4.4, 152), 62.0, Vector2(655.6, 162.6), 0.0],
+	["doreen", Vector3(657.0, 4.4, 169.6), Vector3(654.6, 4.4, 152), 62.0, Vector2(655.6, 162.6), 0.0],
 	["hat", Vector3(692.5, 11.5, 196.5), Vector3(701.6, 7.6, 206.8), 56.0, Vector2(700, 230), 0.0],
 	["board", Vector3(702.4, 11.0, 290.2), Vector3(707.2, 10.8, 289), 50.0, Vector2(704.4, 287.6), 270.0],
 	["thread", Vector3(648, 9, 268), Vector3(652, -1, 215), 60.0, Vector2(643, 262), 0.0],
@@ -563,9 +563,16 @@ func _daylight() -> void:
 	if not her.is_empty():
 		await _go(Vector2(her[0].pos.x, her[0].pos.z + 2.4))
 		ow.duels._start_duel(her[0])
-		for i in 60:
+		# Kept in health meanwhile: on a slow machine these frames are long enough to lose the fight in, and the loser wakes in
+		# Ballusbag, with the ship let go of behind them.
+		for i in 20:
+			OS.delay_msec(_arg("--sea-slow", 0))  # a slow machine, on any
+			if ow.duel != null:
+				ow.duel.p_hp = ow.duel.player_max_hp
 			await bots._ar_frame()
 		_say("duel_aboard", ow.duel != null and ow.hero.global_position.y > 6.5, "y=%.1f" % ow.hero.global_position.y)
+		if ow.duel == null:
+			return  # said above; nothing after this can be played
 		var d: Node = ow.duel
 		Quests.on_kill("npc_maud")
 		d.result = "win"
