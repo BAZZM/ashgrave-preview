@@ -86,6 +86,9 @@ const SETS := {
 	# The walked-out: no boss, no kills. seed: quests marked done before the walk; before: flags set when that quest is
 	# next; shared: its givers have other quests to offer, so a mark may stay over them; climb: a place the routes cannot
 	# get up to, and the place walked to under it.
+	# The one-off weapons' quests (quests_odd.json), in the home land: no boss; their givers have other quests.
+	"odd": {"order": ["odd_pin", "odd_leek", "odd_rock"], "boss": "", "place": "", "land": [],
+		"seed": ["side_thralls", "side_marigold", "rd_stones"], "shared": true},  # seed: what their givers offer first
 	"road": {"order": ["rd_stones", "rd_roll", "rd_wages", "rd_count", "rd_run", "rd_water", "rd_window", "rd_home"],
 		"boss": "", "place": "", "land": [],
 		"seed": ["a2_flood", "a2_bell", "a3_glass", "a3_rite", "a3_ledger", "a3_court", "a3_after"],
@@ -212,6 +215,7 @@ var _g  # overworld_guide.gd, for its road routes
 var _bad: Array = []  # what went wrong in the quest in hand
 var _walked := 0.0
 var _jumps := 0
+var _held := {}  # where the walk was held, by 12 m square: how often
 var _wild_fights := 0
 var _up := ""  # the place a `climb` set the hero down on, until they go elsewhere
 
@@ -305,8 +309,15 @@ func _walk(to: Vector2, stop: float) -> bool:
 		if steps % 45 == 0:
 			if _xz(ow.hero_pos).distance_to(mark) < 1.0:
 				# Held by something: a jump, and a few steps to one side, the other side next time.
+				# The trail is laid afresh from where the hero stands, as a player's is twice a second: it now knows the houses here.
+				path = _g.route(_xz(ow.hero_pos), to)
+				i = 1
 				if ow.mover.try_jump():
 					_jumps += 1
+				var cell := Vector2i(_xz(ow.hero_pos) / 12.0)
+				_held[cell] = int(_held.get(cell, 0)) + 1
+				if int(_held[cell]) == 3:
+					print("TOFFQ held at %.1f,%.1f going to %.1f,%.1f by %.1f,%.1f" % [ow.hero_pos.x, ow.hero_pos.z, to.x, to.y, path[i].x, path[i].y])
 				turn = -turn
 				side = 1.4 * turn
 				side_left = 40
@@ -702,7 +713,7 @@ func run() -> void:
 	if set_name == "cove":  # its gate: any one Brimstone quest
 		Run.data.quests["brim_road"] = {"step": Quests.QUESTS["brim_road"].steps.size(), "count": 0, "done": true}
 		Quests.touch()
-	while set_name in ["road", "elf", "neil", "union"] and not Quests.road(true):
+	while set_name in ["road", "odd", "elf", "neil", "union"] and not Quests.road(true):
 		await ow.get_tree().process_frame  # its quests come in the east's pack (quests.gd road())
 	for id: String in SETS[set_name].get("seed", []):
 		Run.data.quests[id] = {"step": Quests.QUESTS[id].steps.size(), "count": 0, "done": true}
@@ -710,7 +721,7 @@ func run() -> void:
 	if SETS[set_name].has("charter"):
 		Run.data.flags["city_charter"] = SETS[set_name].charter[bots._qb_pick % 3]
 		Quests.touch()
-	_g = (load("res://scripts/overworld_guide.gd") as GDScript).new(Node3D.new())
+	_g = (load("res://scripts/overworld_guide.gd") as GDScript).new(ow)
 	print("TOFFQ start test=%s combat=%d pick=%d quality=%s" % [Run.test_start, Run.combat_level(), bots._qb_pick, Run.quality_level()])
 	await bots._ar_ready(ow.hero_pos)
 	bots._qb_audit()
@@ -728,6 +739,9 @@ func run() -> void:
 	if not bad.is_empty():
 		bots.qb_fail("journal text overflows for %s" % str(bad))
 	var fails := int(Engine.get_meta("qb_fails", 0))
+	for cell: Vector2i in _held:
+		if _held[cell] >= 4:
+			print("TOFFQ held near %d,%d x%d" % [cell.x * 12 + 6, cell.y * 12 + 6, _held[cell]])
 	print("TOFFQ walked=%.0f jumps=%d fights_on_the_way=%d audit_fails=%d" % [_walked, _jumps, _wild_fights, audit_fails])
 	(_g.ow as Node).free()
 	print("TOFFQ DONE quests=%d/%d fails=%d" % [done, order.size(), fails])

@@ -68,7 +68,7 @@ HALL_FILES = ("scripts/dungeon", "scripts/duel_laws.gd", "scenes/hall.tscn", "da
 # not in the core pack, which is full. Only overworld_terrain.gd may load these, and only through `_east_script`
 # (the one quest file is read by quests.gd `road()`). Neil the Seal's (neil*, his armour's icons) are loaded by overworld.gd,
 # once the pack is here. arms_wear.gd is loaded by run.gd `wear()`.
-EAST_FILES = ("scripts/overworld_strid.gd", "scripts/overworld_salt.gd", "scripts/overworld_brim.gd", "scripts/overworld_cove.gd",
+EAST_FILES = ("scripts/mac_look.gd", "scripts/overworld_strid.gd", "scripts/overworld_salt.gd", "scripts/overworld_brim.gd", "scripts/overworld_cove.gd",
               "scripts/overworld_edge.gd", "scripts/edge_walk.gd", "scripts/overworld_nab.gd", "scripts/nab_race.gd", "scripts/war_tales.gd",
               "scripts/world_hud_journal.gd", "scripts/world_hud_lands.gd",  # the scroll: world_hud.gd `_scroll_here()`; its tally (world_hud_tally.gd) and words (faces.json, scroll.json) are core, where there is room
               "scripts/neil.gd", "scripts/neil_figure.gd", "scripts/foreman_figure.gd", "scripts/neil_help.gd", "data/neil.json", "data/quests_neil.json", "art/icon_neilseal_hood.webp", "art/icon_neilseal_armour.webp", "art/icon_neilseal_shield.webp",
@@ -76,6 +76,7 @@ EAST_FILES = ("scripts/overworld_strid.gd", "scripts/overworld_salt.gd", "script
               "scripts/elflamps.gd",  # the lamp trees of every road; loaded by overworld.gd
               "scripts/survey.gd", "scripts/map_notes.gd", "scripts/land_map_ink.gd",  # the mapmaker's posts and what she drew on the map (docs/NANCE.md)
               "scripts/boss_acts.gd", "data/boss_acts.json",  # what each single boss does between its blows (docs/BOSS_ACTS.md); duel.gd
+              "scripts/mac.gd", "scripts/mac_fight.gd", "data/mac.json",  # Mac, whom nobody beats (docs/MAC.md); overworld_duels.gd
               "scripts/sea_gate.gd",  # the Nowt Sea's water, and what fetches SEA_FILES
               "scripts/overworld_tcity.gd", "scripts/overworld_scity.gd", "scripts/overworld_hcity.gd", "scripts/overworld_board.gd", "data/quests_toff.json", "data/quests_strid.json", "data/quests_salt.json", "data/quests_brim.json",
               "data/quests_cove.json", "data/quests_edge.json", "data/quests_nab.json", "data/quests_city.json", "data/quests_elf.json",  # quests.gd EAST
@@ -91,6 +92,7 @@ LAND_FILES = ("data/quests_high.json", "scripts/overworld_high.gd", "scripts/scr
 # the first time a hero comes near that coast (scripts/sea_gate.gd; docs/PERF_BUDGET.md, "The sea's pack").
 SEA_DIR = "sea/"
 HALL_GATES = "data/hall_gates.json"  # made here from dungeons.json (hall_gates): all that the land reads
+HALL_FOLK = "data/hall_folk.json"  # made here from dungeons.json too (hall_folk), into the land's pack
 SHIPPED_TEXTURES = {"packed/terrain_a", "packed/terrain_b", "packed/ripple", "packed/trees"}
 RIG_DIRS = ("assets/rig/", "assets/kaykit/")  # the rig, and the KayKit probe's imports (lane p1, --looktest=wide|close|...)
 RIG_SCRIPTS = {"scripts/rig_visual.gd", "scripts/rig_clips.gd", "scripts/rig_looks.gd", "scripts/rig_check.gd", "scripts/rig_looktest.gd", "scripts/rig_cycle.gd",
@@ -208,6 +210,14 @@ def hall_gates() -> bytes:
     return json.dumps({"halls": out}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def hall_folk() -> bytes:
+    """Who lives in the halls (dungeons.json, the pieces of type `dweller`; test halls left out), for the scroll's page of them (world_hud_famous.gd)."""
+    halls = json.loads((GAME / "data" / "dungeons.json").read_text())["halls"]
+    out = [{"id": p["id"], "name": p["label"], "hall": d["name"], "level": d.get("level", 1), "board": p.get("board", ""), "say": p["lines"][0], "ask": p["ask"]["say"], "after": p["after"][0]}
+           for h, d in halls.items() if not h.startswith("test_") for f in d["floors"] for p in f["pieces"] if p.get("type") == "dweller"]
+    return json.dumps({"folk": sorted(out, key=lambda r: r["level"])}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 def is_hall(rel: str) -> bool:
     return rel.startswith(HALL_FILES) and not rel.startswith("scripts/dungeon_gate")  # the entrances are the land's
 
@@ -227,7 +237,8 @@ def build_pack(with_looktest: bool = False, part: str = "core") -> bytes:
         if p.is_file() and p.relative_to(GAME).as_posix() not in skip
         and part_of(p.relative_to(GAME).as_posix()) == part
     )
-    return pack_files(sorted(files + [(HALL_GATES, hall_gates())]) if part == "core" else files)
+    made = {"core": [(HALL_GATES, hall_gates())] + ([(HALL_FOLK, hall_folk())] if with_looktest else []), "land": [(HALL_FOLK, hall_folk())]}
+    return pack_files(sorted(files + made.get(part, [])))
 
 
 def pack_files(files: list, embedded: bool = False) -> bytes:

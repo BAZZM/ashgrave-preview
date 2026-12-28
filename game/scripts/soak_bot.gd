@@ -883,6 +883,36 @@ func _survey() -> void:
 		await _finish_duel()
 	else:
 		print("SURVEY skip duel-solo (no foe)")
+	# A named band's fight (game/land/bands.gd): the Brothers at their camp, three figures with their flags under the
+	# camp's banner. Desktop tier only: a phone has no camps, and its run has no such stop.
+	if Run.Quality.land():
+		await _until(func(): return _land() != null and not _in_duel(), 120.0)
+		await _wait(2.0)
+		var ow_b := _land()
+		var camp := Vector3(-6, 0, -102)
+		_put(ow_b, camp + Vector3(3, 0, 8))
+		await _until(func(): return _land() == null or _in_duel() or not _foe_near(_land(), camp, "band").is_empty(), 15.0)
+		if _in_duel():
+			# Somebody wild caught the hero first: that fight is not the band's (759 draws read as the band's, 28 Dec 2026).
+			await _finish_duel()
+			await _until(func(): return _land() != null and not _in_duel(), 120.0)
+			_put(_land(), camp + Vector3(3, 0, 8))
+			await _wait(1.0)
+		ow_b = _land()
+		var one := _foe_near(ow_b, camp, "band") if ow_b != null and not _in_duel() else {}
+		if not one.is_empty():
+			await _until(func(): return _land() == null or one.node != null or _in_duel(), 10.0)
+			if not _in_duel() and one.node != null and _land() != null:
+				_land().duels._start_duel(one)
+			if await _until(func(): return _in_duel(), 10.0):
+				await _wait(6.0)
+				if _in_duel() and (_scene().duel.laws as Dictionary).has("band"):
+					await _survey_line("duel-band")
+				else:
+					print("SURVEY skip duel-band (the fight is not the band's)")
+			await _finish_duel()
+		else:
+			print("SURVEY skip duel-band (no band at its camp)")
 	await _until(func(): return _land() != null and not _in_duel(), 120.0)
 	await _wait(2.0)
 	# Into the tower by its gate, then tier 2 and a pack duel there.

@@ -9,12 +9,12 @@ and the core pack pay nothing; a phone sees no camps.
 
 | Band | Where | Who | How they fight |
 |---|---|---|---|
-| The After-You Brothers | Pale Acres (-20, -85) | Aldous, Barnaby, Little Clive | One at a time, wide gaps, three blows then a breather. A gentle first band. Play: `after_you`. |
+| The After-You Brothers | Pale Acres (-6, -102) | Aldous, Barnaby, Little Clive | One at a time, wide gaps, three blows then a breather. A gentle first band. Play: `after_you`. |
 | The Gibbet Wood Players | Gibbet Wood (-200, -150) | Sir Fenwick, Maud the Prompter, Pip | Slow, loud and hard: long wind-ups, heavy blows. Plays: `big_speech`, `exit_pursued`. |
 | The Mire Book Club | Mirefen (-90, 190) | Mr Pollard, Chairwoman Agnes, Quiet Dot | Hexes first: a veil or a bind, then the cut. Plays: `no_spoilers`, `chapter_nine`. |
 | Delf Local 44 | The Delf (120, 30) | Shop Steward Brakes, Big Nev, Joan | Three fast beats together, then a long tea break. Play: `one_out_all_out`. |
 | The Unaccompanied | Kingsrubble (190, -170) | Brother Bass, Sister Descant, Mother Alto | A steady metronome of eight beats with short rests. Plays: `round`, `amen`. |
-| The Ember Inspectorate | Ashlands (-30, -140) | Inspector Cole, Under-Clerk Vane, Stamper Ashby | One flask per visitor; a block earns a written warning (no blocking for 5 s; parry and dodge still answer everything). Plays: `red_tape`, `form_44`. |
+| The Ember Inspectorate | Ashlands (-18, -132) | Inspector Cole, Under-Clerk Vane, Stamper Ashby | One flask per visitor; a block earns a written warning (no blocking for 5 s; parry and dodge still answer everything). Plays: `red_tape`, `form_44`. |
 
 ## How it works
 
@@ -39,3 +39,16 @@ the first leads), `laws`, `plays`, `lines`, a `crest` and a `prop` (both drawn i
 
 `--autoplay=gather --band=<id>` stands the hero at the camp and starts the fight; `BAND <id> result=...` says how it
 went. `--autoplay=gather --band-look=<id>` only looks at the camp, with its own camera.
+
+## Cost
+
+A camp is one drawn mesh and each back flag is one (`bands.gd fuse`: every box and round baked together, colours in
+the corners), the flags without shadows. A band's members stay out of other foes' fights (`overworld_duels.gd`).
+The budget check reads a band fight at the stop `duel-band` (the Brothers at their camp, desktop tier;
+`soak_bot.gd`): 485 draws and 68.7 MB of video memory on 28 Dec 2026 while the camp stood at (-20, -85), near enough to Ballusbag that the
+fight held the town's chunks as well; at (-6, -102) it reads 63.6 MB, as a single land duel there does (63.0 to 63.9).
+A camp wants 40 m or more between it and a town.
+`--band=<id>` prints `BANDCOST <id> draws=...` through the fight; `--band-sign=<id>` looks at the camp's board.
+No wild foe is put within 22 m of a camp (`bands.gd` `CLEAR`): a pack 11 m from the Brothers caught the hero before the
+band did, and that fight, with the three of them standing by, read 759 to 782 draws as the band's. With the doorstep
+clear the stop reads 418 draws and 61.9 MB (28 Dec 2026), and the survey only takes the reading in the band's own fight.
