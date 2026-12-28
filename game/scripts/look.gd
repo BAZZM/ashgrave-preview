@@ -193,11 +193,22 @@ static func touch() -> bool:
 	return _touch == 1
 
 
+## How far in from each side of the screen (in HUD units) an iPhone's camera cut-out reaches when it is held sideways; 0
+## everywhere else. The page measures it (index.html, __ag.side); world_hud.gd asks again twice a second.
+static var side := 0.0
+
+
+static func measure_side(width: float) -> void:
+	if OS.has_feature("web") and handheld():
+		var v: Variant = JavaScriptBridge.eval("(window.__ag && window.__ag.side) ? window.__ag.side() : 0", true)
+		side = width * clampf(float(v), 0.0, 0.12) if v is float or v is int else 0.0
+
+
 ## ---- The gamepad (desk_pad.gd, the desktop build): its buttons reach the HUDs as keys, marked as coming from PAD_DEVICE,
 ## and while it is the last thing used the prompts name its buttons.
 const PAD_DEVICE := 44
 const PAD_KEYS := {"E": "X", "SPACE": "A", "SHIFT": "B", "I": "Y", "M": "LB", "K": "RB", "J": "L3", "B": "R3", "X": "LT", "C": "D-pad up", "H": "D-pad left",
-	"T": "D-pad right", "N": "D-pad down", "ESC": "B", "WASD": "Left stick"}
+	"R": "RT", "T": "D-pad right", "N": "D-pad down", "ESC": "B", "WASD": "Left stick"}
 static var _pad := false
 static var _pad_at := -10000
 static var pad_to := Vector2.INF  # where the pad last put the mouse cursor
