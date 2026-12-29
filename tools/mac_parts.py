@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mac, the boss with the glasses and the moustache: his head, jacket, undershirt and sash (models/mod_*_mac*.glb), his rolled
-newspaper (models/wpn_newspaper.glb) and his rows in models/mod_manifest.json and models/weapons.json.
+newspaper (models/wpn_newspaper.glb), the plane he turns into (wpn_snot_rocket.glb) and his rows in models/mod_manifest.json and models/weapons.json.
 
 Everything is made here from numbers. A solid (head_sdf, hair_sdf) says where the surface is; face features are flat
 shapes drawn from the front and laid on it, so each is one clean colour with no picture behind it.
@@ -25,9 +25,10 @@ SKIN = "E2AC88"
 COL = dict(skin_mac="E2AC88", stubble="C2967E", blush="E09C7E", crease="8A4F3E", lens_tint="F0C9B0", eye_white="FBF8F0", iris="6B4226",
            ink="14131C", tooth="FFFCF2", tooth_line="C9C2B4", gum="7A2430", lip="C4705F", hair_mac="38241B", hair_hi="5E3E2C", tache="2C1B14",
            tache_hi="543626", glass_rim="191821", rim_hi="6E7A96", glint="F4FBFF", lens_sky="A9C6DE", jade_glow="3FE0B0", coat_white="F1EFE8", coat_navy="27325A",
-           coat_face="27325A", coat_line="C9CCD4", tee="FFFDF6", zip="8C95A8", sash="27325A", sash_fold="3D4C80", paper="EFE7D2", print_="4A4B58", string="D23A2A")
+           coat_face="27325A", coat_line="C9CCD4", tee="FFFDF6", zip="8C95A8", sash="27325A", sash_fold="3D4C80", shell_rim="9A5A24", shell_hi="F0B866", tape="F4EFE2", paper="EFE7D2", print_="4A4B58", string="D23A2A",
+           hull_green="1E7A46", hull_deep="135233", hull_yellow="F6CC1E", hull_cream="F1E9CF", pane="1B2538", metal="B4BDCB", metal_deep="454C5E", fan="D7DEE8", snot="9BE23C")
 # Drawn without an ink line of their own (mj_figure.gd _cel_mats, "fine_"): the line is as thick as a spectacle frame.
-FINE = set("stubble blush crease lens_tint eye_white iris ink tooth gum lip tooth_line glass_rim rim_hi glint lens_sky coat_face coat_line zip sash_fold tache tache_hi hair_hi jade_glow".split())
+FINE = set("stubble blush crease lens_tint eye_white iris ink tooth gum lip tooth_line glass_rim rim_hi glint lens_sky shell_rim shell_hi tape coat_face coat_line zip sash_fold tache tache_hi hair_hi jade_glow snot pane fan".split())
 C = np.array([0, 1.70, 0.0])  # the middle of the head
 
 
@@ -307,19 +308,8 @@ def mirror(pts):
     return np.asarray(pts)*(-1, 1)
 
 
-def head(names):
-    h = Piece(names)
-    for b in ("mac_specs", "mac_tint", "mac_tache", "mac_curl"):
-        h.bone(b, "head")
-    h.bone("mac_lens", "mac_specs")
-
-    def lay(mat, poly, lift, bone="head", step=.008, nor=None, sdf=head_sdf):
-        """A flat shape drawn from the front, laid on the face `lift` above it."""
-        v, t = fill(poly, step)
-        p = front(v, sdf)
-        n = grad(sdf, p)
-        h.add(mat, p+n*lift, n if nor is None else np.tile(nor, (len(p), 1)), t, bone)
-
+def skin(h, sdf=head_sdf, mat_="skin_mac"):
+    """The face's skin and both ears."""
     # The skin: seen from the front as a disc, close points on the face and wide ones round the back.
     far = hexes((-2.3, -2.3), (2.3, 2.3), .24)
     close = hexes((-.95, -.95), (.95, .95), .098)
@@ -329,17 +319,17 @@ def head(names):
     v, t = fill(np.column_stack([np.cos(ring), np.sin(ring)])*2.3, .05, pts)
     a = np.linalg.norm(v, axis=1)
     d = np.column_stack([v[:, 0]*np.sinc(a/np.pi), v[:, 1]*np.sinc(a/np.pi), np.cos(a)])
-    p = radial(d, head_sdf)
+    p = radial(d, sdf)
     keep = ~((p[t][:, :, 1].min(1) > 1.815) | ((p[t][:, :, 2].max(1) < -.03) & (p[t][:, :, 1].min(1) > 1.70)))
     t = t[keep]
     used, t = np.unique(t, return_inverse=True)
     p = p[used]
-    h.add("skin_mac", p, grad(head_sdf, p), t.reshape(-1, 3), "head")
+    h.add(mat_, p, grad(sdf, p), t.reshape(-1, 3), "head")
     # A neck of his own weight: the body's is too slim for this head.
     # Ears
     for s in (-1, 1):
         line = spline([(0, -.026), (.012, -.018), (.017, .004), (.015, .022), (.004, .030), (-.008, .022), (-.010, 0), (-.007, -.020)], 4, True)
-        for mat, k, out in (("skin_mac", 1.0, 0), ("crease", .55, .0035)):
+        for mat, k, out in ((mat_, 1.0, 0), ("crease", .55, .0035)):
             v, t = fill(line*k+(0, .002 if k < 1 else 0), .02)
             edge = np.linalg.norm(v/(.017, .030), axis=1)
             # the ear stands off the head at the back
@@ -358,6 +348,22 @@ def head(names):
                 rr = np.concatenate([q[:m], q2[:m]])
                 out_ = rr-rr.mean(0)
                 h.add(mat, rr, out_/np.linalg.norm(out_, axis=1)[:, None], side, "head")
+
+
+def head(names):
+    h = Piece(names)
+    for b in ("mac_specs", "mac_tint", "mac_tache", "mac_curl"):
+        h.bone(b, "head")
+    h.bone("mac_lens", "mac_specs")
+
+    def lay(mat, poly, lift, bone="head", step=.008, nor=None, sdf=head_sdf):
+        """A flat shape drawn from the front, laid on the face `lift` above it."""
+        v, t = fill(poly, step)
+        p = front(v, sdf)
+        n = grad(sdf, p)
+        h.add(mat, p+n*lift, n if nor is None else np.tile(nor, (len(p), 1)), t, bone)
+
+    skin(h)
 
     # Stubble: the jaw from ear to ear, lifted a hair off the skin. Drawn round the head: angle, height.
     def wrap(mat, poly, lift, step, scale=.10):
@@ -425,6 +431,7 @@ def head(names):
     specs(h)
     hair(h)
     h.save("head_mac")
+    return h
 
 
 def tache(h):
@@ -471,9 +478,10 @@ def hairs(h, p, s, bone):
         h.add("tache_hi", pos, nor, t, bone)
 
 
-def specs(h):
-    """Round lenses in a thin dark rim, a heavier line across the brow, and two cuts of light on each lens."""
-    b = "mac_specs"
+def specs(h, b="mac_specs", spare=False):
+    """Round lenses in a thin dark rim, a heavier line across the brow, and two cuts of light on each lens.
+    `spare`: the pair he gives away (face_mac_specs), in tortoiseshell, with tape round the bridge."""
+    dark, high = ("shell_rim", "shell_hi") if spare else ("glass_rim", "rim_hi")
 
     def at(xy, dz=0):
         xy = np.asarray(xy, float)
@@ -481,25 +489,26 @@ def specs(h):
     for s in (-1, 1):
         line = lens_line(s, 1.0, 24)
         pos, nor, t = tube(at(line), .0026, 4, 1, up=(0, 0, 1), closed=True)
-        h.add("glass_rim", pos, nor, t, b)
+        h.add(dark, pos, nor, t, b)
         k = np.arange(-2, 30, 2)[:9]*1  # from hinge to nose over the top
         top = lens_line(s, 1.03, 30)[k % 30]
         r = np.interp(np.arange(len(k)), [0, 1, 4, 7, 8], [.0040, .0062, .0056, .0048, .0026])
         pos, nor, t = tube(at(top, .0010), r, 5, .72, up=(0, 0, 1))
-        h.add("glass_rim", pos, nor, t, b)
+        h.add(dark, pos, nor, t, b)
         # a small light on the brow line
         q = at(lens_line(s, 1.03, 30)[2:8], .0056)
         q[:, 1] += .0012
         pos, nor, t = tube(q, np.interp(np.arange(6), [0, 2.5, 5], [.0003, .0011, .0003]), 4, 1, ends=False)
-        h.add("rim_hi", pos, nor, t, b)
+        h.add(high, pos, nor, t, b)
         # in his hair the lenses hold the sky, or nobody would see dark glasses on dark hair
-        v, t = fill(lens_line(s, .96, 24), .05)
-        h.add("lens_sky", at(v, -.0005), np.tile(UP, (len(v), 1)), t, "mac_lens")
+        if not spare:
+            v, t = fill(lens_line(s, .96, 24), .05)
+            h.add("lens_sky", at(v, -.0005), np.tile(UP, (len(v), 1)), t, "mac_lens")
         # the arm: from the hinge back over the ear
         z = specs_z(.0765)
         arm = spline([(.0750, 1.7170, z), (.0860, 1.7180, z-.012), (.0985, 1.7180, .075), (.1080, 1.7170, .030), (.1110, 1.7150, -.005), (.1090, 1.7000, -.026)], 2)*(s, 1, 1)
         pos, nor, t = tube(arm, np.interp(np.arange(len(arm)), [0, 3, len(arm)-1], [.0052, .0036, .0026]), 4, .8)
-        h.add("glass_rim", pos, nor, t, b)
+        h.add(dark, pos, nor, t, b)
         # the glint: a broad cut and a thin one, high on the outer side of each lens, leaning the same way
         for x0, wide, y0, y1 in ((-.0290, .0032, -.0060, .0120), (-.0205, .0012, .001, .0165)):
             lo, hi = np.array([x0, y0]), np.array([x0+(y1-y0)*.55, y1])
@@ -509,36 +518,54 @@ def specs(h):
     bridge = spline([(-.0125, 1.7150), (-.006, 1.7205), (.006, 1.7205), (.0125, 1.7150)], 4)
     q = at(bridge, .003)
     pos, nor, t = tube(q, .0036, 6, .8, up=(0, 0, 1))
-    h.add("glass_rim", pos, nor, t, b)
+    h.add(dark, pos, nor, t, b)
+    if spare:
+        pos, nor, t = tube(at([(-.0052, 1.7203), (0, 1.7208), (.0052, 1.7203)], .003), .0056, 6, .8, up=(0, 0, 1))
+        h.add("tape", pos, nor, t, b)
+
+
+def spare_specs(names):
+    """His spare glasses, for the hero (item `macs_spares`): the same frame, let down to the hero's eyes."""
+    h = Piece(names)
+    specs(h, "head", True)
+    for bits in h.got.values():
+        for pos, *_ in bits:
+            pos -= (0, .007, .004)
+    h.save("face_mac_specs")
 
 
 LINE = [(-180, 1.600), (-140, 1.615), (-118, 1.655), (-104, 1.722), (-90, 1.722), (-84, 1.672), (-76, 1.676), (-70, 1.738), (-52, 1.783),
         (-20, 1.800), (15, 1.806), (45, 1.795), (62, 1.768), (72, 1.738), (77, 1.676), (84, 1.672), (90, 1.722), (104, 1.722), (118, 1.655), (140, 1.615), (180, 1.600)]
 
 
-def hair(h):
-    """Short at the sides, full on top, and combed from his left across the forehead."""
+def shell(h, mat, sdf, line):
+    """What covers the skull down to `line` (degrees round the head, height): hair, or a cap."""
     ring = np.linspace(-180, 180, 73)[:-1]
-    want = np.interp(ring, *np.array(LINE).T)
+    want = np.interp(ring, *np.array(line).T)
     az = np.radians(ring)
     lo, hi = np.full(72, .2), np.full(72, 2.6)
     for _ in range(26):  # how far down from the crown the hair's edge lies
         m = (lo+hi)/2
-        y = radial(np.column_stack([np.sin(m)*np.sin(az), np.cos(m), np.sin(m)*np.cos(az)]), hair_sdf)[:, 1]
+        y = radial(np.column_stack([np.sin(m)*np.sin(az), np.cos(m), np.sin(m)*np.cos(az)]), sdf)[:, 1]
         lo, hi = np.where(y > want, m, lo), np.where(y > want, hi, m)
     edge = np.column_stack([np.sin(az), np.cos(az)])*lo[:, None]
     v, t = fill(edge, .19)
     a = np.linalg.norm(v, axis=1)
     d = np.column_stack([v[:, 0]*np.sinc(a/np.pi), np.cos(a), v[:, 1]*np.sinc(a/np.pi)])
-    p = radial(d, hair_sdf)
-    h.add("hair_mac", p, grad(hair_sdf, p), t, "head")
+    p = radial(d, sdf)
+    h.add(mat, p, grad(sdf, p), t, "head")
     # its edge turns in to the skin
     e = p[:72]
     q = e+(C-e)*.10
     side = np.concatenate([[[i, (i+1) % 72, 72+i], [(i+1) % 72, 72+(i+1) % 72, 72+i]] for i in range(72)])
-    n = grad(hair_sdf, e)-(0, .8, 0)
+    n = grad(sdf, e)-(0, .8, 0)
     n = np.tile(n/np.linalg.norm(n, axis=1)[:, None], (2, 1))
-    h.add("hair_mac", np.concatenate([e, q]), n, side, "head")
+    h.add(mat, np.concatenate([e, q]), n, side, "head")
+
+
+def hair(h):
+    """Short at the sides, full on top, and combed from his left across the forehead."""
+    shell(h, "hair_mac", hair_sdf, LINE)
 
     both = lambda x: np.minimum(hair_sdf(x), head_sdf(x)-.004)
 
@@ -637,25 +664,28 @@ JACKET = ("hips", "spine", "chest", "head", "upperarm.l", "lowerarm.l", "upperar
 ARMS = ("upperarm.l", "upperarm.r", "lowerarm.l", "lowerarm.r")
 
 
-def clothes(body):
-    trunk = Trunk(body)
+class Tailor:
+    """Cloth laid on the body: sheets round the trunk, sleeves round the arms, held by the bones of the skin under them."""
+    def __init__(self, body):
+        self.body, self.trunk = body, Trunk(body)
 
-    def weigh(piece, pos, own, but=(), sway=None):
+
+    def weigh(self, piece, pos, own, but=(), sway=None):
         """Weights and shapes of the skin under cloth; `own`: on the jacket's bones."""
-        w, sh = body.near(pos, 20, .035, but)
+        w, sh = self.body.near(pos, 20, .035, but)
         # what hangs at the hips follows a thigh only half way, or a long step bends the sash like rubber
-        leg = [i for i, n in enumerate(body.names) if n.startswith("upperleg")]
+        leg = [i for i, n in enumerate(self.body.names) if n.startswith("upperleg")]
         held = np.interp(pos[:, 1], [.85, .94], [.25, .6])[:, None]
-        w[:, body.names.index("hips")] += (w[:, leg]*held).sum(1)
+        w[:, self.body.names.index("hips")] += (w[:, leg]*held).sum(1)
         w[:, leg] *= 1-held
         if own:  # but the coat's two front skirts are carried by the thighs under them
             k = np.interp(pos[:, 1], [.86, .955], [1, 0])*np.interp(pos[:, 2], [-.06, .02], [0, 1])
             w *= 1-k[:, None]
             left = np.clip(.5+pos[:, 0]/.05, 0, 1)
-            w[:, body.names.index("upperleg.l")] += k*left
-            w[:, body.names.index("upperleg.r")] += k*(1-left)
+            w[:, self.body.names.index("upperleg.l")] += k*left
+            w[:, self.body.names.index("upperleg.r")] += k*(1-left)
         full = np.zeros((len(pos), len(piece.names)))
-        for i, n in enumerate(body.names):
+        for i, n in enumerate(self.body.names):
             if w[:, i].any():
                 to = piece.bone("mac_j_"+n, n) if own else piece.names.index(n)
                 if to >= full.shape[1]:
@@ -663,19 +693,19 @@ def clothes(body):
                 full[:, to] += w[:, i]
         return full, sh
 
-    def sheet(piece, mat, az, y, out, own, but=(), close=False):
-        """az, y, out: arrays [row, column]."""
-        p = trunk.at(az.ravel(), y.ravel(), out.ravel()).reshape(*az.shape, 3)
-        if close:  # a round neck lies on the neck, not out on the shoulders
+    def sheet(self, piece, mat, az, y, out, own, but=(), neck=None):
+        """az, y, out: arrays [row, column]. `neck`: the height of a round neck at each column."""
+        p = self.trunk.at(az.ravel(), y.ravel(), out.ravel()).reshape(*az.shape, 3)
+        if neck is not None:  # a round neck lies on the neck, not out on the shoulders
             f = np.clip((y-(neck-.045))/.040, 0, 1)[..., None]**1.5
             on = np.stack([np.sin(az)*(.074+out-.009), y, -.031+np.cos(az)*(.066+out-.009)], 2)
             p = p*(1-f)+on*f
         nor, t = grid(p, False)
-        w, sh = weigh(piece, p.reshape(-1, 3), own, but)
+        w, sh = self.weigh(piece, p.reshape(-1, 3), own, but)
         piece.add(mat, p.reshape(-1, 3), nor, t, w, sh)
         return p
 
-    def arm(piece, mat, s, xs, rs, own, n=11):
+    def arm(self, piece, mat, s, xs, rs, own, n=11):
         """A sleeve round the arm; rs: its radius at each x."""
         xs = np.asarray(xs, float)
         a = np.arange(n)/n*2*np.pi
@@ -686,8 +716,13 @@ def clothes(body):
         pos = p.reshape(-1, 3)
         rad = pos-np.stack([np.repeat(s*xs, n), np.full(len(pos), my), np.repeat(mz, n)], 1)
         nor = np.where(((nor*rad).sum(1) < 0)[:, None], -nor, nor)
-        w, sh = weigh(piece, pos, own)
+        w, sh = self.weigh(piece, pos, own)
         piece.add(mat, pos, nor, t, w, sh)
+
+
+def clothes(body):
+    tl = Tailor(body)
+    trunk, weigh, sheet, arm = tl.trunk, tl.weigh, tl.sheet, tl.arm
 
     # ---- the undershirt
     tee = Piece(body.names)
@@ -698,10 +733,10 @@ def clothes(body):
     neck = 1.516+.026*(1-np.cos(cols))/2*1.0-.030*np.exp(-(cols/.55)**2)
     y = .965+(neck[None]-.965)*v
     out = np.interp(v, [0, .2, .8, 1], [.012, .010, .010, .009])*np.ones_like(az)
-    sheet(tee, "tee", az, y, out, False, ARMS, True)
+    sheet(tee, "tee", az, y, out, False, ARMS, neck)
     # the neck band
     y = neck[None]+np.array([-.012, -.005, .004])[:, None]
-    sheet(tee, "coat_line", np.repeat(cols[None], 3, 0), y, np.array([.0100, .0165, .0060])[:, None]*np.ones((3, 28)), False, ARMS, True)
+    sheet(tee, "coat_line", np.repeat(cols[None], 3, 0), y, np.array([.0100, .0165, .0060])[:, None]*np.ones((3, 28)), False, ARMS, neck)
     # his own neck, stouter than the body's, and the upper arm that shows when the jacket is off
     rows_ = [(1.455, .100, .070, -.040), (1.485, .086, .062, -.036), (1.510, .068, .058, -.030), (1.535, .060, .056, -.024), (1.565, .057, .056, -.016), (1.610, .055, .056, -.010)]
     a = np.arange(18)/18*2*np.pi
@@ -852,7 +887,11 @@ def newspaper():
     for y in (.085, .100):
         pos, nor, t = tube(np.column_stack([np.cos(a)*.0375, np.full(16, y), np.sin(a)*.0365]), .0048, 6, 1, closed=True)
         n.add("string", pos, nor, t, "x")
-    # plain mesh, no bones, as the other weapons are
+    plain(n, "newspaper")
+
+
+def plain(n, name, fine=()):
+    """Saves models/wpn_<name>.glb: a plain mesh, no bones, as the other weapons are."""
     data, views, acc, prims, mats = bytearray(), [], [], [], []
 
     def push(v, typ, kind, box=False):
@@ -869,14 +908,106 @@ def newspaper():
         pos, nor = (np.concatenate([b[i] for b in bits]) for i in (0, 1))
         base = np.cumsum([0]+[len(b[0]) for b in bits])
         tr = np.concatenate([b[2]+o for b, o in zip(bits, base)])
-        mats.append(tm.material(mat.rstrip("_"), COL[mat]))
+        mats.append(tm.material(("fine_" if mat in fine else "")+mat.rstrip("_"), COL[mat]))
         prims.append(dict(attributes=dict(POSITION=push(pos, 5126, "VEC3", True), NORMAL=push(nor, 5126, "VEC3")), indices=push(tr.ravel(), 5123, "SCALAR"), material=len(mats)-1))
-    g = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0, name="newspaper")], meshes=[dict(name="newspaper", primitives=prims)],
+    g = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0, name=name)], meshes=[dict(name=name, primitives=prims)],
              materials=mats, accessors=acc, bufferViews=views, buffers=[dict(byteLength=len(data))])
     meta = json.dumps(g, separators=(",", ":")).encode()
     meta += b" "*(-len(meta) % 4)
-    (tm.ROOT/"wpn_newspaper.glb").write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28+len(meta)+len(data), len(meta), b"JSON")+meta
+    (tm.ROOT/f"wpn_{name}.glb").write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 28+len(meta)+len(data), len(meta), b"JSON")+meta
                                               + struct.pack("<I4s", len(data), b"BIN\0")+data)
+
+
+def rocket(face):
+    """SNOT ROCKET (mac_rocket.gd): a green and yellow jet with Mac's own head for its nose. It flies to +z; the nose is at 0."""
+    n = Piece(["x"])
+    big, mid = 2.7, np.array([0, 1.690, .02])
+    gone = [face.names.index(b) for b in ("mac_curl", "mac_lens")]
+    for mat, bits in face.got.items():
+        for pos, nor, t, w, _ in bits:
+            if w[:, gone].any() or np.abs(pos[:, 0]).min() > .080 and mat in ("skin_mac", "crease"):
+                continue  # what waits for other rounds, and the ears, which are inside the plane
+            t = t[pos[t][:, :, 2].mean(1) > .012]
+            if len(t):
+                used, t = np.unique(t, return_inverse=True)
+                n.add(mat, (pos[used]-mid)*big, nor[used], t.reshape(-1, 3), "x")
+
+    def skin(mat, rings, wrap=True, mid=None):
+        """A sheet of rings, its normals away from the middle of each ring."""
+        p = np.asarray(rings, float)
+        nor, t = grid(p, wrap)
+        c = np.repeat(p.mean(1) if mid is None else np.asarray(mid, float).reshape(-1, 3), p.shape[1], axis=0)
+        n.add(mat, p.reshape(-1, 3), np.where(((nor*(p.reshape(-1, 3)-c)).sum(1) < 0)[:, None], -nor, nor), t, "x")
+
+    # The body: z, half width, half height, middle. Green, with a cream crown and a yellow line between them.
+    body = np.array([(.02, .300, .385, 0), (-.03, .345, .430, 0), (-.16, .400, .470, 0), (-.45, .440, .490, 0), (-1.0, .445, .490, 0), (-1.75, .430, .470, .01), (-2.3, .330, .360, .08), (-2.75, .180, .200, .17), (-3.0, .050, .060, .23)])
+    def ring(a, k=1.0, rows=body):
+        return [np.column_stack([np.sin(a)*w*k, m+np.cos(a)*h*k, np.full(len(a), z)]) for z, w, h, m in rows]
+    side = np.radians(62)
+    skin("hull_cream", ring(np.linspace(-side, side, 13)), False, ring(np.zeros(1), 0))
+    skin("hull_green", ring(np.linspace(side, 2*np.pi-side, 25)), False, ring(np.zeros(1), 0))
+    for s in (-1, 1):
+        skin("hull_yellow", ring(s*np.radians([58, 63, 69]), 1.012), False, ring(np.zeros(1), 0))
+        for i in range(9):  # windows
+            z = -.42-i*.17
+            a = s*np.radians(np.array([77, 88]))
+            q = np.array([[(np.sin(b)*.4475, np.cos(b)*.494, z+dz) for b in a] for dz in (0, -.085)])
+            n.add("pane", q.reshape(-1, 3), np.tile([s, .1, 0], (4, 1)), [[0, 1, 2], [1, 3, 2]], "x")
+    a = np.arange(28)/28*2*np.pi
+    pos, nor, t = tube(np.column_stack([np.sin(a)*.305, np.cos(a)*.390, np.full(28, .02)]), .040, 7, 1, up=(0, 0, 1), closed=True)
+    n.add("hull_yellow", pos, nor, t, "x")
+
+    def wing(mat, at, chords, thick, lift):
+        """A blade of a wing through the points `at`, each `chords` long from its front edge back, `lift` its thin way."""
+        prof = [(0, 0), (.06, .5), (.30, 1), (.70, .6), (1, .06), (.70, -.5), (.30, -.8), (.06, -.45)]
+        rr = [[np.array(p)+np.array([0, 0, -c*u])+np.array(lift)*th*v for u, v in prof] for p, c, th in zip(at, chords, thick)]
+        rr.append([np.mean(rr[-1], 0)]*8)
+        skin(mat, rr, True, [np.mean(r, 0) for r in rr])
+
+    for s in (-1, 1):
+        at = [(s*.30, -.14, -.62), (s*1.25, -.03, -1.02), (s*2.35, .12, -1.52)]
+        wing("hull_green", at, (1.05, .70, .32), (.085, .055, .025), (0, 1, 0))
+        wing("hull_yellow", [np.add(p, (0, 0, .035)) for p in at], (.20, .155, .095), (.075, .052, .030), (0, 1, 0))
+        tail = [(s*.10, .20, -2.42), (s*.90, .30, -2.80)]
+        wing("hull_green", tail, (.42, .20), (.035, .018), (0, 1, 0))
+        wing("hull_yellow", [np.add(p, (0, 0, .02)) for p in tail], (.10, .06), (.034, .022), (0, 1, 0))
+        # an engine: cowl, lip, the dark inside, a fan and its hub
+        ex, ey, ez = s*1.12, -.36, -.72
+        def round_(rows, k=18):
+            b = np.arange(k)/k*2*np.pi
+            return [np.column_stack([ex+np.cos(b)*r, ey+np.sin(b)*r, np.full(k, ez+z)]) for z, r in rows]
+        skin("metal", round_([(.02, .245), (-.10, .270), (-.40, .262), (-.72, .190), (-.74, .150)]))
+        b = np.arange(18)/18*2*np.pi
+        pos, nor, t = tube(np.column_stack([ex+np.cos(b)*.232, ey+np.sin(b)*.232, np.full(18, ez+.02)]), .030, 6, 1, up=(0, 0, 1), closed=True)
+        n.add("fan", pos, nor, t, "x")
+        for mat, r, z in (("metal_deep", .225, -.06), ("snot", .150, -.745)):  # the well at the front; the glow behind
+            q = np.vstack([np.column_stack([ex+np.cos(b)*r, ey+np.sin(b)*r, np.full(18, ez+z)]), [(ex, ey, ez+z)]])
+            n.add(mat, q, np.tile([0, 0, 1. if mat == "metal_deep" else -1.], (19, 1)), [[i, (i+1) % 18, 18] for i in range(18)], "x")
+        for i in range(9):
+            c0, c1 = i/9*2*np.pi, i/9*2*np.pi+.34
+            q = np.array([(ex+np.cos(c0)*.05, ey+np.sin(c0)*.05, ez-.04), (ex+np.cos(c0)*.205, ey+np.sin(c0)*.205, ez-.04), (ex+np.cos(c1)*.205, ey+np.sin(c1)*.205, ez-.05)])
+            n.add("fan", q, np.tile([0, 0, 1.], (3, 1)), [[0, 1, 2]], "x")
+        skin("hull_yellow", round_([(.03, .001), (.02, .035), (-.04, .055)], 10), True, [(ex, ey, ez-.2)]*3)
+        wing("hull_deep", [(ex, ey+.22, ez-.12), (ex, -.05, ez-.20)], (.42, .42), (.03, .03), (1, 0, 0))
+
+    # The fin: tall, a yellow edge, and a throwing star where an airline has its bird.
+    fin = [(0, .36, -2.05), (0, 1.22, -2.72)]
+    wing("hull_green", fin, (.80, .34), (.045, .024), (1, 0, 0))
+    wing("hull_yellow", [np.add(p, (0, .01, .03)) for p in fin], (.13, .10), (.048, .032), (1, 0, 0))
+    for s in (-1, 1):
+        r = np.tile([.155, .050], 4)
+        c = np.arange(8)/8*2*np.pi+.2
+        v, t = fill(np.column_stack([np.cos(c)*r, np.sin(c)*r]), .5)
+        n.add("hull_yellow", np.column_stack([np.full(len(v), s*.050), .80+v[:, 1], -2.74+v[:, 0]]), np.tile([float(s), .15, 0], (len(v), 1)), t, "x")
+    # It is a snot rocket: a drip at the end of his nose.
+    nose = (np.array([.016, 1.6625, .1235])-mid)*big
+    path = nose+np.array([(0, .012, 0), (.003, -.018, .012), (.004, -.055, .018), (.003, -.090, .016)])
+    pos, nor, t = tube(path, [.010, .016, .017, .030], 8, 1, up=(0, 0, 1))
+    n.add("snot", pos, nor, t, "x")
+    k = np.arange(10)/9*np.pi
+    skin("snot", [np.column_stack([path[-1][0]+np.sin(y)*.034*np.cos(b), np.full(10, path[-1][1]-.012+np.cos(y)*.040), path[-1][2]+np.sin(y)*.034*np.sin(b)]) for y in k for b in [np.arange(10)/10*2*np.pi]], True, [path[-1]-(0, .012, 0)]*10)
+    plain(n, "snot_rocket", FINE)
+    print("snot_rocket:", sum(len(b[2]) for bits in n.got.values() for b in bits), "triangles")
 
 
 OUTFIT = dict(pieces=["head_mac", "torso_mac_tee", "torso_mac_jacket", "belt_mac_sash", "legs_civ_trousers_soot", "legs_start_wraps", "feet_tabi_waraji"],
@@ -884,7 +1015,8 @@ OUTFIT = dict(pieces=["head_mac", "torso_mac_tee", "torso_mac_jacket", "belt_mac
 ROWS = [dict(file="head_mac.glb", slot="head", hides_regions=["head_top", "face_upper", "face_lower"], hides_slots=["hair", "face"]),
         dict(file="torso_mac_tee.glb", slot="torso", hides_regions=["torso", "neck", "upper_arms"], hides_slots=[]),
         dict(file="torso_mac_jacket.glb", slot="cloak", hides_regions=[], hides_slots=[]),
-        dict(file="belt_mac_sash.glb", slot="skirt", hides_regions=[], hides_slots=[])]
+        dict(file="belt_mac_sash.glb", slot="skirt", hides_regions=[], hides_slots=[]),
+        dict(file="face_mac_specs.glb", slot="face", hides_regions=[], hides_slots=[])]
 
 
 def rows():
@@ -906,9 +1038,11 @@ def rows():
 
 if __name__ == "__main__":
     b = Body()
-    head(b.names)
+    face = head(b.names)
+    spare_specs(b.names)
     clothes(b)
     newspaper()
+    rocket(face)
     for f, blob in tm.outputs.items():
         f.write_bytes(blob)
     rows()

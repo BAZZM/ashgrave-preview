@@ -16,6 +16,9 @@ const REACH_UP := 2.0
 var ow: Overworld
 var _reached := ""
 var _wide_t := 0.0
+## [foe, fall] of a drop attack whose fight begins once the mover's frame is over: begun inside it, the mover then put the hero
+## back at the land's coordinates in the duel's frame, far out of the camera's sight.
+var _drop: Array = []
 
 
 func _init(owner_world: Overworld) -> void:
@@ -23,6 +26,13 @@ func _init(owner_world: Overworld) -> void:
 
 
 func _check_surroundings(delta: float) -> void:
+	if not _drop.is_empty():
+		var on: Dictionary = _drop[0]
+		var fell: float = _drop[1]
+		_drop = []
+		if ow.duel == null and is_instance_valid(on.node):
+			ow.duels._start_duel(on, fell)
+			return
 	if ow.bots != null and ow.bots.agreal_hold():
 		return
 	ow.near = {}
@@ -33,7 +43,9 @@ func _check_surroundings(delta: float) -> void:
 	var now := Time.get_ticks_msec()
 	var camped: bool = ow.clan != null and ow.clan.home(ow.hero_pos)
 	# Howarth Edge: the hounds of the mist will not come for a hero who stands in lantern light (Land.edge_lit).
-	var lamplit: bool = ow.hero_pos.z > Land.Z_MAX and ow.hero_pos.x > Land.EAST_X and Land.edge_lit(Vector2(ow.hero_pos.x, ow.hero_pos.z), Run.data.get("edge_lamps", [])) or ow.elflamps != null and ow.elflamps.safe(ow.hero_pos)
+	var lamplit: bool = ow.hero_pos.z > Land.Z_MAX and ow.hero_pos.x > Land.EAST_X and Land.edge_lit(Vector2(ow.hero_pos.x, ow.hero_pos.z), Run.data.get("edge_lamps", [])) or ow.elflamps != null and ow.elflamps.safe(ow.hero_pos) or ow.harry != null and ow.harry.hidden()
+	# Coming down from a height that makes a drop attack: the last metre does not start the fight, the landing does (drop_attack).
+	var plunge: bool = ow.mover._air and ow.mover._vy < 0.0 and ow.mover._from_y - ow.walk_y(ow.hero_pos.x, ow.hero_pos.z) >= float(Tune.DROP.min)
 	for e in ow.ents:
 		var d: float = Vector2(e.pos.x - ow.hero_pos.x, e.pos.z - ow.hero_pos.z).length()
 		if e.type == "foe":
@@ -88,7 +100,7 @@ func _check_surroundings(delta: float) -> void:
 			v2.set_pace((CHASE if own < 0.0 else 8.8) / 5.5 if walking >= 1.0 else 1.0)
 			if d < 8.0:
 				foe_close = true
-			if d < 2.5 and not camped and (calm < 3 or own > 0.0) and ow._t >= float(e.get("rest", 0.0)) and ow._bot not in ["gather", "pvp_a", "pvp_b"] and not ow.mover.dash_iframes() and not ow.mover.aloft() \
+			if d < 2.5 and not camped and (calm < 3 or own > 0.0) and ow._t >= float(e.get("rest", 0.0)) and ow._bot not in ["gather", "pvp_a", "pvp_b"] and not ow.mover.dash_iframes() and not ow.mover.aloft() and not plunge \
 					and ow.terrain.open_line(e.pos, ow.hero_pos):
 				ow.duels._start_duel(e)
 				return
@@ -160,7 +172,7 @@ func drop_attack(fell: float) -> void:
 				best = d
 				on = e
 	if not on.is_empty():
-		ow.duels._start_duel(on, fell)
+		_drop = [on, fell]
 
 
 func prompt() -> String:

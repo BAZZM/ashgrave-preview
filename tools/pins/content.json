@@ -6892,6 +6892,47 @@
    "slot": "weapon",
    "upgrade_price": [570, 1140]
   },
+  "macs_spares": {
+   "describe": "9 defence, +20 health, wider parry",
+   "exists": true,
+   "hero_look": {
+    "accent": "Color(0.15, 0.3, 0.75, 1.0)",
+    "body": "Color(0.62, 0.65, 0.72, 1.0)",
+    "over": {
+     "back_blade": false,
+     "blade": [1.1, 0.085],
+     "blade_tint": "Color(0.86, 0.88, 0.92, 1.0)",
+     "shield_kind": "heater"
+    },
+    "style": "hero"
+   },
+   "hero_look_upgraded": {
+    "accent": "Color(0.15, 0.3, 0.75, 1.0)",
+    "body": "Color(0.62, 0.65, 0.72, 1.0)",
+    "over": {
+     "back_blade": false,
+     "blade": [1.1, 0.085],
+     "blade_tint": "Color(0.86, 0.88, 0.92, 1.0)",
+     "shield_kind": "heater"
+    },
+    "style": "hero"
+   },
+   "info": {
+    "def": 9,
+    "drops": "Mac, for lasting all five of his rounds",
+    "hp": 20,
+    "loot": true,
+    "name": "Mac's Spare Glasses",
+    "one_off": true,
+    "price": 1300,
+    "set": "",
+    "slot": "helm",
+    "tier": 4,
+    "window": 0.05
+   },
+   "slot": "helm",
+   "upgrade_price": [780, 1560]
+  },
   "menhir_pike": {
    "describe": "Long reach: the first cut of each opening hits 1.6x, 162% damage, Quake I: breaks guards 35% faster",
    "exists": true,
@@ -9857,6 +9898,7 @@
     "shogun_kabuto",
     "raven_mask",
     "neilseal_hood",
+    "macs_spares",
     "wickkeepers_hood",
     "heron_kasa",
     "page_mask",
@@ -26644,7 +26686,14 @@
    ["cinder_vial", 120],
    ["wolf_pelt", 90],
    ["crown_shard", 150],
-   ["ember_glass_blade", 180]
+   ["ember_glass_blade", 180],
+   ["long_weight", 1],
+   ["elbow_grease", 1],
+   ["steam_bucket", 1],
+   ["skyhook", 1],
+   ["tartan_paint", 1],
+   ["glass_hammer", 1],
+   ["box_of_nowt", 1]
   ],
   "max_flasks": 3,
   "stock": [
@@ -27184,6 +27233,13 @@
     "buy": 1800,
     "id": "neilseal_hood",
     "sell": 720,
+    "starting": false,
+    "tab": "helm"
+   },
+   {
+    "buy": 1300,
+    "id": "macs_spares",
+    "sell": 520,
     "starting": false,
     "tab": "helm"
    },
@@ -28016,6 +28072,13 @@
      "name": "Old bone",
      "price": 5
     },
+    "box_of_nowt": {
+     "about": "Nowt in it, guaranteed. Harry says one in ten is faulty.",
+     "name": "Box of nowt",
+     "price": 1,
+     "rank": "obscure",
+     "use": "OPEN"
+    },
     "broken_blade": {
      "name": "Broken heir blade",
      "price": 20
@@ -28052,6 +28115,13 @@
      "name": "Drowned rosary",
      "price": 30
     },
+    "elbow_grease": {
+     "about": "Rubbed into the weapon in hand, it sharpens the edge one step. No whetstone, no smith.",
+     "name": "Tin of elbow grease",
+     "price": 1,
+     "rank": "obscure",
+     "use": "RUB IN"
+    },
     "ember_glass": {
      "name": "Ember-glass shard",
      "price": 36
@@ -28067,6 +28137,12 @@
     "ember_studs": {
      "name": "Ember studs",
      "price": 64
+    },
+    "glass_hammer": {
+     "about": "Goes off by itself at your next fight: the foe starts half broken. So does the hammer.",
+     "name": "Glass hammer",
+     "price": 1,
+     "rank": "obscure"
     },
     "grave_dust": {
      "name": "Grave dust",
@@ -28087,6 +28163,12 @@
     "iron_rivets": {
      "name": "Iron rivets",
      "price": 24
+    },
+    "long_weight": {
+     "about": "You asked for one, so you had one. It teaches patience, and it holds doors.",
+     "name": "Long weight",
+     "price": 1,
+     "rank": "obscure"
     },
     "lung_pipe": {
      "name": "Lung-pipe",
@@ -28145,9 +28227,30 @@
      "name": "Rook feather",
      "price": 26
     },
+    "skyhook": {
+     "about": "Hooks onto the sky and hoists you nine metres. Come down on a foe and it starts off balance.",
+     "name": "Skyhook",
+     "price": 1,
+     "rank": "obscure",
+     "use": "HOOK ON"
+    },
+    "steam_bucket": {
+     "about": "Tipped out, it hides you for 45 seconds: nothing comes for you unless you walk into it.",
+     "name": "Bucket of steam",
+     "price": 1,
+     "rank": "obscure",
+     "use": "TIP OUT"
+    },
     "tally_page": {
      "name": "Tally page",
      "price": 3
+    },
+    "tartan_paint": {
+     "about": "Paints the weapon in hand tartan, for good. A second tin takes it off again.",
+     "name": "Tin of tartan paint",
+     "price": 1,
+     "rank": "obscure",
+     "use": "PAINT"
     },
     "tonic": {
      "name": "Surge tonic",
@@ -29292,6 +29395,19 @@
      "slot": "shield",
      "theme": "root_court",
      "tier": 2
+    },
+    "macs_spares": {
+     "def": 9,
+     "drops": "Mac, for lasting all five of his rounds",
+     "hp": 20,
+     "loot": true,
+     "name": "Mac's Spare Glasses",
+     "one_off": true,
+     "price": 1300,
+     "set": "",
+     "slot": "helm",
+     "tier": 4,
+     "window": 0.05
     },
     "moss_kasa": {
      "def": 7,
@@ -32151,10 +32267,10 @@
      "type": "station"
     },
     {
-     "face": "Vector2(381.70001, 60.0)",
+     "face": "Vector2(382.5, 60.0)",
      "id": "winnie",
      "label": "Winnie Tatters",
-     "pos": "Vector2(381.70001, 66.2)",
+     "pos": "Vector2(382.5, 66.4)",
      "r": 2.5,
      "type": "npc"
     },
@@ -33214,6 +33330,17 @@
       "plume": false
      },
      "scale": 1.1,
+     "style": "duelist"
+    },
+    "harry": {
+     "accent": "Color(0.1176, 0.1333, 0.2, 1.0)",
+     "body": "Color(0.3686, 0.5608, 0.3843, 1.0)",
+     "over": {
+      "cape": 0.0,
+      "half_cape": false,
+      "plume": false
+     },
+     "scale": 1.0,
      "style": "duelist"
     },
     "hetty": {

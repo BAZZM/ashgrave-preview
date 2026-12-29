@@ -1619,17 +1619,17 @@ scenario('way', 'the wayside oddities: each of the twelve sites stands on reacha
   return { ok: r === 'ok' && rows.length === 33 && rows.every((l) => / ok=true/.test(l)) && c.errors.length === 0, notes };
 });
 
-scenario('way-by', 'the byways (the older east\'s oddities): each site stands on reachable ground, the hat is lost to a sprint and carried home at a run, the ducks take a casting vote only from a side, the bush is found three times in three places, the queue is lost by stepping out and won by waiting, the well pays back and shuts, the fingerpost is stopped wrong and then right, and the sums paid are right', async (ctx) => {
+scenario('way-by', 'the byways (the older east\'s oddities): each site stands on reachable ground, the hat is lost to a sprint and carried home at a run, the ducks take a casting vote only from a side, the bush is found three times in three places, the queue is lost by stepping out and won by waiting, the well pays back and shuts, the fingerpost is stopped wrong and then right, and the sums paid are right; then the old land\'s six: a snail bet lost and won, the badger behind the hero three times, the frogs\' hymn trodden wrong and right, the candle lost to the wind and kept, the door walked through shut and open, the cloud herded into its fold', async (ctx) => {
   const relay = await ctx.newRelay();
   const c = await ctx.client('full');
   c.quality = 'full';
   c.stopRe = /^BY done/;
   await c.start(ctx.base, ['--autoplay=gather', '--delf-test', '--way-by-test'], [relay.url]);
-  const r = await waitUntil([c], () => c.find(c.stopRe), 200);
+  const r = await waitUntil([c], () => c.find(c.stopRe), 330);
   const notes = errorNotes([c]);
   const rows = c.lines.filter((l) => /^BY \w+ ok=/.test(l));
-  notes.push(...(r === 'ok' ? rows : [`no BY done within 200s (${r})`]));
-  return { ok: r === 'ok' && rows.length === 26 && rows.every((l) => / ok=true/.test(l)) && c.errors.length === 0, notes };
+  notes.push(...(r === 'ok' ? rows : [`no BY done within 330s (${r})`]));
+  return { ok: r === 'ok' && rows.length === 45 && rows.every((l) => / ok=true/.test(l)) && c.errors.length === 0, notes };
 });
 
 // Places where the camera once stood in a wall, a stall, a gate post or a crag. A single rock may still pass before the hero.
@@ -2161,6 +2161,60 @@ scenario('mac', 'Mac, the boss nobody beats: he stands by his slate, FIGHT start
     ['five ways to finish him, five rounds', '5 of 5', `${cleared} of ${tried}`, cleared === 5 && tried === 5],
     ['the fight is lost', 'RESULT lose Mac', result.slice(0, 60), result.startsWith('RESULT lose Mac')],
     ['he still stands, nothing counts as a win, the hero is home', 'standing=1 best=5 fell=1 won=0 home=true', after, /standing=1 best=5 fell=1 won=0 .*home=true/.test(after)],
+    ['his spare glasses are the hero\'s', 'spares=true', lineOf(c.lines, /^MAC after/) || 'no line', /spares=true/.test(lineOf(c.lines, /^MAC after/) || '')],
+  ];
+  const notes = errorNotes([c]);
+  await c.close();
+  const ok = notes.length === 0 && rows.every((r) => r[3]);
+  for (const [label, spec, got, good] of rows) notes.push(`${good ? 'ok ' : 'BAD'} ${label}: ${got}  (spec ${spec})`);
+  return { ok, notes };
+}, true);
+
+// ---- 4b7. Harry the tradesman (harry.gd, world_hud_harry.gd, data/harry.json; harry_bot.gd; docs/HARRY.md): his page is
+// pressed as a pointer presses it, and each odd thing is used and read. HARRY_SHOTS=DIR takes his pictures.
+scenario('harry', 'Harry the tradesman: his cart stands on clear ground, his page sells and runs out, and the long weight, elbow grease, steam, skyhook, tartan paint, glass hammer and box of nowt each do their thing', async (ctx) => {
+  const shots = process.env.HARRY_SHOTS || '';
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('harry', shots ? { width: 1100, height: 760, dpr: Number(process.env.HARRY_DPR || 1) } : undefined);
+  c.look = 'cel';
+  c.stopRe = /^HARRYBOT end/;
+  await c.start(ctx.base, ['--start=act2', '--autoplay=gather', `--harry-bot=${shots ? 'show' : 'ways'}`], [relay.url]);
+  let taken = 0;
+  const end = Date.now() + 240 * 1000;
+  while (Date.now() < end && !c.find(/^HARRYBOT end/) && !c.errors.length) {
+    await sleep(100);
+    const due = shots ? c.lines.filter((l) => /^HARRYBOT view/.test(l)) : [];
+    if (taken < due.length) {
+      fs.mkdirSync(shots, { recursive: true });
+      await c.page.screenshot({ path: path.join(shots, `harry-${due[taken++].split(' ')[2]}.png`) }).catch(() => {});
+    }
+  }
+  const notes = errorNotes([c]);
+  const want = ['ground', 'near', 'hello', 'page', 'bought', 'gone', 'wait_begins', 'long_weight', 'elbow_grease', 'tartan_paint', 'box_of_nowt', 'steam_bucket', 'skyhook', 'glass_hammer', 'clear_air', 'in_view'];
+  let good = notes.length === 0;
+  for (const w of want) {
+    const line = c.find(new RegExp(`^HARRYBOT ${w} `)) || 'no line';
+    const ok = / ok=true/.test(line);
+    good = good && ok;
+    notes.push(`${ok ? 'ok ' : 'BAD'} ${line === 'no line' ? w + ': no line' : line.replace('HARRYBOT ', '')}`);
+  }
+  await c.close();
+  return { ok: good, notes };
+}, true);
+
+scenario('mac-rocket', 'SNOT ROCKET, Mac\'s special: he becomes the plane, it bursts on a hero who stands still, goes by one who dodges and leaves him open, an arrow brings it down, and the end of a round breaks it off; each time he is back on his feet and the plane is gone', async (ctx) => {
+  const relay = await ctx.newRelay();
+  const c = await ctx.client('mac-rocket');
+  c.stopRe = /^MACBOT end/;
+  await c.start(ctx.base, ['--start=act3', '--autoplay=gather', '--mac', '--mac-bot=rocket'], [relay.url]);
+  await waitUntil([c], () => c.find(/^MACBOT end/), 240);
+  const how = c.lines.filter((l) => /^MAC rocket /.test(l)).map((l) => l.slice(11)).join(', ');
+  const ends = c.lines.filter((l) => /^MACBOT flight/.test(l));
+  const rows = [
+    ['hit, miss, shot down, broken off', 'hit, miss, down', how, /^hit, miss, down/.test(how)],
+    ['he stands again and the plane is gone, four times', '4 of 4', `${ends.filter((l) => /his=true plane=false/.test(l)).length} of ${ends.length}`, ends.length === 4 && ends.every((l) => /his=true plane=false/.test(l))],
+    ['only the first one hurt', 'hits=1', ends[3] || 'no line', /hits=1 /.test(ends[3] || '')],
+    ['a dodge leaves him open for two seconds and more', 'open=2.0 to 2.4', ends[1] || 'no line', /open=2\.[0-4]/.test(ends[1] || '')],
   ];
   const notes = errorNotes([c]);
   await c.close();
@@ -2887,7 +2941,7 @@ scenario('hall-pine', 'the root knot and the law regrow (docs/DUNGEONS.md, "Cour
 scenario('hall-wheel', 'the prayer wheels: a slow one and a quick one that turns about, struck slat by slat, a painted door run through and a note read; then again with wrong throws first: a dart is turned, a sleeper hears the bell', async (ctx) => {
   const solved = ['tl_one', 'tl_two'].map((id) => new RegExp(`^HALL piece=${id} type=wheel result=solved `));
   const rooms = ['tl_easy', 'tl_hard', 'tl_back'];
-  const clean = await hallRun(ctx, 'test_wheel', { args: ['--skills=14'], rooms, lines: [...solved, /^HALL piece=tl_two .* first=true /, /^HALL piece=tl_paint type=secret result=solved /, /^HALL CLEAR test_wheel /], seconds: 300 });
+  const clean = await hallRun(ctx, 'test_wheel', { args: ['--skills=14'], rooms, lines: [...solved, /^HALL piece=tl_one .*veil=true/, /^HALL piece=tl_two .* first=true /, /^HALL piece=tl_paint type=secret result=solved /, /^HALL CLEAR test_wheel /], seconds: 300 });
   if (!clean.ok) return clean;
   const missed = await hallRun(ctx, 'test_wheel', { args: ['--skills=20', '--hallmiss=3'], rooms, seconds: 360,
     lines: [...solved, /^HALL piece=tl_one .*result=miss .*why=plain/, /^HALL piece=tl_two .*result=miss tries=3 /, /^HALL piece=tl_heard .*result=woken /, /^HALL CLEAR test_wheel /] });
@@ -2932,10 +2986,10 @@ scenario('hall-noodle', 'the pour and the law steam: a sliding row, a blind bowl
 // Those who live in the halls (docs/DUNGEONS.md, "Dwellers"; dungeon_piece_dweller.gd), one of each kind of ask, in the small hall test_dweller.
 scenario('hall-dweller', 'three dwellers of a test hall: each is talked to, its ask (a fact, a fight won unhurt, a quiet crossing) met and paid for, and one opens a side vault; the hall clears the same with all of them left alone; and by hand, one who has asked still knows it after a reload', async (ctx) => {
   const rooms = ['te_yard', 'te_ring', 'te_hush', 'te_end'];
-  const asks = { te_fact: 'fact', te_knight: 'unhurt', te_quiet: 'quiet' };
+  const asks = { te_fact: 'fact', te_knight: 'unhurt', te_quiet: 'quiet', te_errand: 'fact' };  // te_errand: an errand, met by te_fact's being paid (`paid:`)
   const talked = Object.entries(asks).flatMap(([id, ask]) => [new RegExp(`^HALL dweller=${id} state=met ask=${ask} `), new RegExp(`^HALL dweller=${id} state=done ask=${ask} .*gift=`)]);
   const clean = await hallRun(ctx, 'test_dweller', { args: ['--skills=12'], rooms: [...rooms, 'te_vault'], seconds: 240,
-    lines: [...talked, /^HALL dweller=te_fact state=asked /, /^HALL dweller=te_knight state=asked /, /^HALL CLEAR test_dweller .*vaults/] });
+    lines: [...talked, /^HALL dweller=te_errand state=done .*gift=.*the_Test_Pair/, /^HALL dweller=te_fact state=asked /, /^HALL dweller=te_knight state=asked /, /^HALL CLEAR test_dweller .*vaults/] });
   if (!clean.ok) return clean;
   let spoke = '';
   const alone = await hallRun(ctx, 'test_dweller', { args: ['--skills=12', '--hall-side=0'], rooms, lines: [/^HALL CLEAR test_dweller /], seconds: 240, also: (all) => { spoke = lineOf(all, /^HALL dweller=/); } });
