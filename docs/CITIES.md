@@ -367,6 +367,53 @@ A first version was built on 29 Dec and lost before it was pushed; this one was 
 
 Pictures: `--hcity-shot=18..28` (views `bits_*`), with `--booky=2 --quality=full`; a view is held about ten seconds.
 
+## The Water-Spider Crossing: Olive's game at Lido Bank (30 Dec 2026)
+
+Olive Plunkett wants to know whether anybody can cross the Wharr dry, so that she need never. `game/scripts/crossing.gd` (east pack), one node
+`overworld_tcity.gd` `build` adds to the land; its meshes stand only while the hero is within 75 m. Save key `cross`: `{best, paid}`, as the flock's.
+
+- **Ground**: Lido Bank's own reach of the river, from the wheel to 3 m short of the bridge, in a frame of the river's (`at(along, across)`). The gong is by the
+  bandstand, the flag on the far bank by the bridge's end. All of it lies in one chunk.
+- **Play**: E at the gong begins it and gives it up. A line of floats comes up; over on them to the flag, that line goes under, and a harder one comes up for the way
+  home. The hero wears a cork belt: the meta "laden", so that every jump is short (a plain sprint jump would clear the river). A pale ring is round the next float.
+- **The floats** (`KINDS`, `LINES`; five out, four home, and the bath on both): a straw ring holds 2 s; a tea tray 0.9 s; a barrel rolls its rider on, then goes; the bath, with somebody in it who minds, drifts
+  and never sinks. Each rocks and bubbles before it goes, takes 0.45 s to go under and is back about 3 s later.
+- **Falling in** costs time only: back to the line's own bank, or to the bath once it has been reached on that line. Dry land between the two ends does not count.
+- **How it stands**: each float is a solid (`solids.gd`) in the chunk, moved and lowered in place; the mover does the rest. Its own rule that water stops
+  a body on foot means nobody walks off a float, only jumps. With no run on, every top is at -INF: there is nothing there.
+- **Reach**, Agility 1, belt on: a jump at a run 4.3 m, from standing 1.9 m; with the second jump 7.4 m and 3.4 m. The gaps between edges are 1.8 to 3.1 m.
+- **Prizes**, once each: inside 180 s 80 garlic, 50 s 160, 28 s 350. The robot takes 18 s.
+- **Quests** (`quests_city.json`): `city_cross_over` 1400 (olive), `city_cross_tuba` 1410 (horace: with his tuba on the back, and one fall ends it), `city_cross_cert` 1420 (olive: inside 50 s, then
+  `frame`, `truth` or `float`). Feats: `cross_over`, `cross_tuba`, `cross_duck`.
+
+Check: `node tools/check.js crossing` (`crossing_bot.gd`; both tiers). `--autoplay=gather --delf-test` with `--crossing-tune=N` for times as three sorts of player, `--crossing-gaps` for jumps against
+gaps, `--crossing-shot=N,N` for pictures (0 the gong, 1 the way out, 2 from above, 3 the way home, 4 the bath, 5 the barrel, 6 a ring going, 7 the tuba, 8 as played, 9 the flag).
+
+## The Dye Rush: three vats, two arms (30 Dec 2026)
+
+A small game at Saltcote's Dye Wharf: six white jackets, dyed the colours asked for and hung on the line before nightfall. `game/scripts/dye_rush.gd`
+(east pack), a node `overworld_scity.gd` `build` adds to the land once; the meshes stand only while the hero is within 75 m. Everything in it is in the
+wharf's own frame (`_wharf_frame`). Save key `dye`: `{best, paid, clean}`. All numbers are at the head of the script.
+
+- **Where**: the knocker (`BOARD`, prompt DYE, GIVE UP while a rush is on) by the road's end, the basket of whites (`BASKET`) beside it, a marked lantern at each vat,
+  and the line (`LINE_Z`, `PEGS`) from a bamboo of its own to the end posts of the two drying racks. Only the knocker and the bamboo are solid.
+  Dolly stands in the lane between two vats: while a rush is on, somebody who runs straight into her is let round (`_round_her`).
+- **Play**: one use button for all of it (`_what`): TAKE, DIP, PULL OUT, HANG, BIN IT, SWAP. It is one entry of `chunk.ents` that goes where the hero goes, as the paper
+  round's is, so nobody's TALK gets in the way. The jacket is carried on a bamboo over the back, where its colour shows from behind.
+- **Colours**: weld yellow, madder red, woad blue; two make orange, green or purple, all three black. The marks (sun, flame, waves) stand on the vats' lanterns, on the
+  jackets and on each order's paper lantern, so that an order is also its recipe and nobody has to tell colours apart. "race_lines" says it in words.
+- **The dip**: a ring closes on a band over the hero's head; the band turns gold while a pull is good. Good from 0.60 to 1.15 s in the weld, 0.75 to 1.35 in the madder, 0.95 to
+  1.60 in the woad (`VATS`). Sooner is pale (dip again), later or walked away from is ruined, and a white has to be fetched again.
+- **Orders**: always two of one dip, the three of two and one black, shuffled, three showing at a time. A jacket nobody wants goes in the river (BIN IT at the line, SWAP at the basket).
+- **The crow**: comes after the second jacket is hung and again near the end; six seconds after it lands it has the jacket, unless somebody comes within 2.8 m of it.
+- **Prizes**, once each: inside 120 s 80 garlic, 70 s 160, 45 s 350; the first rush with no jacket spoilt 150. More than 24 m off, a duel or a journey ends it.
+- **Quests** (`quests_city.json`, giver `mordant`): `city_dye_rush` 1430, `city_dye_black` 1440 (while it asks, a rush is four black jackets, with no times or prizes),
+  `city_dye_wrong` 1450 (inside 70 s, then `wrong`, `right` or `arms`). Feats: `dye_rush`, `dye_black`, `dye_brass`.
+
+Check: `node tools/check.js dye-rush` (`dye_rush_bot.gd`, both tiers, about ten minutes). Times for tuning: `--autoplay=gather --delf-test --dye-tune=5` (a perfect
+hand, a practised one and somebody new). What stops a body there: `--dye-map`. Pictures: `--dye-shot=N,N` (0 idle, 1 the orders, 2 a dip, 3 the crow, 4 as played, 5 a full
+line, 6 the river, 7 a dip as played, 8 the marks), with `--booky=2 --quality=full`.
+
 ## Whose time is it: the two games' boards and the sheep's voices (30 Dec 2026)
 
 `game/scripts/south_board.gd` (east pack): a board of best times by the bell at Hawton and one by the news stand at Howarth. Each lists the locals' times,

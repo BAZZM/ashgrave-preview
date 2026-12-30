@@ -119,6 +119,12 @@ func run() -> void:
 	if Array(OS.get_cmdline_user_args()).any(func(x: String) -> bool: return x.begins_with("--paper")):
 		await (load("res://scripts/paper_round_bot.gd") as GDScript).new(bots, ow).run()  # Mrs Inkpen's paper round in Howarth
 		return
+	if Run.args_ask(["--crossing"]):
+		await (load("res://scripts/crossing_bot.gd") as GDScript).new(bots, ow).run()  # Olive Plunkett's floats over the Wharr
+		return
+	if Run.args_ask(["--dye"]):
+		await (load("res://scripts/dye_rush_bot.gd") as GDScript).new(bots, ow).run()  # Dolly Mordant's dye rush in Saltcote
+		return
 	if Array(OS.get_cmdline_user_args()).any(func(x: String) -> bool: return x.begins_with("--hcity")):
 		await (load("res://scripts/hcity_bot.gd") as GDScript).new(bots, ow).run()  # Hawton's Tup Mart and Howarth's Inkpen Yard: pictures and walks
 		return
