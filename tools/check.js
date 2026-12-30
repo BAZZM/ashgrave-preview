@@ -1724,7 +1724,7 @@ scenario('way-folk', 'the people at the regions\' own buildings: all eighteen st
 // The land's playthings (game/land/play.gd, docs/PLAYTHINGS.md): each has a robot game/scripts/play_<name>_bot.gd that prints
 // "PLAY <check> ok=true|false ..." for each check, "PLAY done: N" at the end (N: how many checks it made).
 for (const [name, what] of [
-  ['feet', 'the feel of the feet: a jump just off an edge and one pressed just before landing are made, a cut jump is lower than a held one, a ledge just out of reach is pulled up onto and one too high is not, a heavy landing at a run rolls, and the second jump is learnt from its scroll'],
+  ['feet', 'the feel of the feet: a jump just off an edge and one pressed just before landing are made, a tapped Space makes the whole jump and the whole second jump, a ledge just out of reach is pulled up onto and one too high is not, a heavy landing at a run rolls, and the second jump is learnt from its scroll'],
   ['loose', 'things that move when touched: kicked, rolled, bounced off walls, floated, broken by a dash and put back'],
   ['ropes', 'the ropes down from the high places: taken hold of, slid down to the end, let go of half way, and none can be ridden up'],
   ['drums', 'the bouncing drums: thrown up by a landing, higher on the beat, and their course is run'],
@@ -2907,7 +2907,9 @@ const BUDGET = {
       name: 'desktop (full) 817x645', view: { width: 817, height: 645, dpr: 1, audio: true }, quality: 'full', heap: 256,
       // stop: [malloc in use MB, Godot video MB, draw calls]
       phases: Object.fromEntries(['title', 'land-village', 'land-meadow', 'land-forest', 'land-marsh', 'land-quarry', 'land-ruins',
-        'land-ashlands', 'duel-solo', 'duel-band', 'tower', 'duel-pack'].map((p) => [p, [128, p === 'land-quarry' ? 68 : 64, p === 'duel-band' ? 800 : 500]])),
+        'land-ashlands', 'duel-solo', 'duel-band', 'tower', 'duel-pack'].map((p) => [p, [128, ['land-quarry', 'duel-solo', 'duel-band'].includes(p) ? 68 : 64, p === 'duel-band' ? 800 : p === 'land-village' ? 560 : 500]])),
+      // 30 Dec 2026 (owner, card: "Raise both, this build only"): duel-solo and duel-band video memory 64 -> 68 MB (64.3-66.5 read),
+      // land-village draw calls 500 -> 560 (493-512 read, the modelled climbs and region buildings). Desktop only.
       // duel-band (29 Dec 2026, the coordinator's decision): 800 draw calls (531-709 read: three foes, their flags and camp).
       // duel-band: the Brothers' camp moved off Ballusbag's chunks (28 Dec), 63.6 of 64 MB video.
       // duel-band (28 Dec 2026): a named band's fight on the land (game/land/bands.gd), three foes with their flags at their camp. Desktop only.
